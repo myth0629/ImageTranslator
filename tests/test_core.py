@@ -295,6 +295,22 @@ class TestProTypesetAndCleaning(unittest.TestCase):
         vlines = core._wrap_var("하나 둘 셋\n넷 다섯", f, [200.0, 200.0, 200.0], allow_break=True)
         self.assertEqual(vlines, ["하나 둘 셋", "넷 다섯"])
 
+    def test_wrap_var_breaks_long_word_to_each_line_width(self):
+        # 타원 말풍선: 위/아래 줄이 좁아도 띄어쓰기 없는 긴 외침을 줄마다 폭에 맞춰 끊어야 함
+        f = core._font(self.font_path, 16)
+        ch = f.getlength("아")
+        word = "으" + "아" * 10 + "악"  # 12글자
+        widths = [ch * 3 + 1, ch * 6 + 1, ch * 3 + 1]
+        lines = core._wrap_var(word, f, widths, allow_break=True)
+        self.assertIsNotNone(lines)
+        self.assertEqual("".join(lines), word)
+        for line, w in zip(lines, widths):
+            self.assertLessEqual(f.getlength(line), w * 1.04)
+        # 줄 머리 금지 문자는 앞 글자에 붙어 줄 맨 앞에 오지 않음
+        lines2 = core._wrap_var("아" * 8 + "!?", f, [ch * 4 + 1, ch * 6 + 1], allow_break=True)
+        self.assertIsNotNone(lines2)
+        self.assertTrue(all(l[0] not in core._NO_LINE_START for l in lines2))
+
     def test_fit_with_scale_compresses_narrow_box(self):
         text = "안녕하세요 반갑습니다"
         sz_n, _, sc_n = core._fit_with_scale(text, self.font_path, 110, 80, 32)

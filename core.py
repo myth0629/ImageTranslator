@@ -974,21 +974,51 @@ def _font(path: str, size: int) -> ImageFont.FreeTypeFont:
 _NO_LINE_START = set("?!.,…~)」』】―-—♡♥")
 
 
+def _measurer(font: ImageFont.FreeTypeFont) -> Callable[[str], float]:
+    """같은 폰트로 같은 문자열 폭을 여러 번 재지 않도록 메모이즈한 getlength."""
+    memo: dict[str, float] = {}
+
+    def measure(s: str) -> float:
+        w = memo.get(s)
+        if w is None:
+            w = memo[s] = font.getlength(s)
+        return w
+
+    return measure
+
+
 def _tokenize_para(
-    para: str, font: ImageFont.FreeTypeFont, max_w: float, allow_break: bool
+    para: str,
+    measure: Callable[[str], float],
+    max_w: float,
+    allow_break: bool,
+    char_split: bool = False,
 ) -> Optional[list[tuple[str, bool]]]:
-    """문단을 (토큰 문자열, 앞 공백 여부) 목록으로 분해."""
+    """문단을 (토큰 문자열, 앞 공백 여부) 목록으로 분해.
+
+    max_w 보다 긴 어절은 allow_break 일 때만 쪼갠다.
+    char_split=True 이면 글자 단위로 쪼개(줄 머리 금지 문자는 앞 글자에 붙임) 줄마다 폭이 다른
+    배치에서 DP가 각 줄 폭에 맞춰 끊을 위치를 고르게 한다."""
     tokens: list[tuple[str, bool]] = []
     for word in para.split():
-        if font.getlength(word) <= max_w:
+        if measure(word) <= max_w:
             tokens.append((word, True))
         elif not allow_break:
             return None
+        elif char_split:
+            first = True
+            for ch in word:
+                if not first and ch in _NO_LINE_START:
+                    prev, sp = tokens[-1]
+                    tokens[-1] = (prev + ch, sp)
+                else:
+                    tokens.append((ch, first))
+                    first = False
         else:
             cur = ""
             first = True
             for ch in word:
-                if font.getlength(cur + ch) <= max_w or not cur or ch in _NO_LINE_START:
+                if measure(cur + ch) <= max_w or not cur or ch in _NO_LINE_START:
                     cur += ch
                 else:
                     tokens.append((cur, first))
@@ -1006,27 +1036,62 @@ def _join_tokens(tokens: list[tuple[str, bool]], i: int, j: int) -> str:
     return "".join(parts)
 
 
-def _wrap(text: str, font: ImageFont.FreeTypeFont, max_w: float, allow_break: bool = True) -> Optional[list[str]]:
+def _segments(
+    tokens: list[tuple[str, bool]],
+    measure: Callable[[str], float],
+    limit: float,
+    must_new: Optional[list[bool]] = None,
+) -> list[list[tuple[int, str, float]]]:
+    """각 시작 토큰 i 에 대해 (끝 j, 줄 문자열, 폭) 후보를 폭이 limit 을 넘는 첫 후보까지 만든다.
+    문자열은 이어 붙여 만들고 폭은 한 번만 잰다 (DP가 줄마다 다시 재지 않도록)."""
+    M = len(tokens)
+    out: list[list[tuple[int, str, float]]] = []
+    for i in range(M):
+        segs: list[tuple[int, str, float]] = []
+        s = tokens[i][0]
+        for j in range(i + 1, M + 1):
+            if j > i + 1:
+                if must_new is not None and must_new[j - 1]:
+                    break
+                tok, sp = tokens[j - 1]
+                s = s + (" " if sp else "") + tok
+            w = measure(s)
+            segs.append((j, s, w))
+            if w > limit:
+                break
+        out.append(segs)
+    return out
+
+
+def _wrap(
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_w: float,
+    allow_break: bool = True,
+    measure: Optional[Callable[[str], float]] = None,
+) -> Optional[list[str]]:
     """균형(DP) 줄바꿈: 최소 줄 수를 유지하면서 줄 길이 편차와 1~2글자 고아 줄을 최소화.
     번역문의 \\n 은 그대로 존중. allow_break=False 이면 어절이 안 들어갈 때 None 반환."""
+    measure = measure or _measurer(font)
     lines: list[str] = []
     denom = max(1.0, float(max_w))
     for para in text.split("\n"):
-        tokens = _tokenize_para(para, font, max_w, allow_break)
+        tokens = _tokenize_para(para, measure, max_w, allow_break)
         if tokens is None:
             return None
         if not tokens:
             continue
         M = len(tokens)
+        segs = _segments(tokens, measure, max_w)
         dp: list[tuple[int, float] | None] = [None] * (M + 1)
         nxt = [0] * (M + 1)
+        line_of: list[str] = [""] * (M + 1)
         dp[M] = (0, 0.0)
         for i in range(M - 1, -1, -1):
             best_key = None
             best_j = i + 1
-            for j in range(i + 1, M + 1):
-                s = _join_tokens(tokens, i, j)
-                w = font.getlength(s)
+            best_s = tokens[i][0]
+            for j, s, w in segs[i]:
                 if w > max_w:
                     if j == i + 1 and allow_break:
                         slack = 0.0
@@ -1042,17 +1107,16 @@ def _wrap(text: str, font: ImageFont.FreeTypeFont, max_w: float, allow_break: bo
                 if best_key is None or cand < best_key:
                     best_key = cand
                     best_j = j
-                if w > max_w:
-                    break
+                    best_s = s
             dp[i] = best_key
             nxt[i] = best_j
+            line_of[i] = best_s
         if dp[0] is None:
             return None
         idx = 0
         while idx < M:
-            j = nxt[idx]
-            lines.append(_join_tokens(tokens, idx, j))
-            idx = j
+            lines.append(line_of[idx])
+            idx = nxt[idx]
     return lines or [""]
 
 
@@ -1254,17 +1318,27 @@ def _span(inner: np.ndarray, top: float, lh: int, cx: float):
     return (starts[j] + ends[j]) / 2, int(ends[j] - starts[j])
 
 
-def _wrap_var(text: str, font, widths: list[float], allow_break: bool) -> Optional[list[str]]:
-    """줄마다 폭이 다른 균형(DP) 줄바꿈 (타원이면 가운데 줄이 길고 균형 있게 배치)."""
+def _wrap_var(
+    text: str,
+    font,
+    widths: list[float],
+    allow_break: bool,
+    measure: Optional[Callable[[str], float]] = None,
+) -> Optional[list[str]]:
+    """줄마다 폭이 다른 균형(DP) 줄바꿈 (타원이면 가운데 줄이 길고 균형 있게 배치).
+
+    가장 넓은 줄에도 안 들어가는 긴 어절은 글자 단위로 쪼개, 좁은 줄(타원 위/아래)에서도
+    각 줄 폭에 맞춰 끊을 수 있게 한다."""
     if not widths:
         return None
     max_any = max(widths)
     if max_any <= 0:
         return None
+    measure = measure or _measurer(font)
     tokens: list[tuple[str, bool]] = []
     must_new: list[bool] = []
     for p_idx, para in enumerate(text.split("\n")):
-        ptoks = _tokenize_para(para, font, max_any, allow_break)
+        ptoks = _tokenize_para(para, measure, max_any, allow_break, char_split=True)
         if ptoks is None:
             return None
         for t_idx, tok in enumerate(ptoks):
@@ -1275,25 +1349,24 @@ def _wrap_var(text: str, font, widths: list[float], allow_break: bool) -> Option
 
     M = len(tokens)
     L = len(widths)
+    # 줄 후보(시작 i → 끝 j)의 문자열/폭은 줄 번호와 무관하므로 한 번만 계산해 모든 줄에서 재사용
+    segs = _segments(tokens, measure, max_any * 1.04, must_new)
     dp: dict[tuple[int, int], tuple[int, float]] = {}
-    nxt: dict[tuple[int, int], int] = {}
+    nxt: dict[tuple[int, int], tuple[int, str]] = {}
     for li in range(L + 1):
         dp[(li, M)] = (0, 0.0)
 
     for li in range(L - 1, -1, -1):
         w_lim = widths[li]
+        if w_lim <= 0:
+            continue
         denom = max(1.0, float(w_lim))
+        hard = w_lim * 1.04
         for i in range(M - 1, -1, -1):
-            if w_lim <= 0:
-                continue
             best_key = None
-            best_j = -1
-            for j in range(i + 1, M + 1):
-                if j - 1 > i and must_new[j - 1]:
-                    break
-                s = _join_tokens(tokens, i, j)
-                w = font.getlength(s)
-                if w > w_lim * 1.04:
+            best = None
+            for j, s, w in segs[i]:
+                if w > hard:
                     break
                 sub = dp.get((li + 1, j))
                 if sub is None:
@@ -1303,18 +1376,18 @@ def _wrap_var(text: str, font, widths: list[float], allow_break: bool) -> Option
                 cand = (sub[0] + 1, sub[1] + slack * slack + orphan)
                 if best_key is None or cand < best_key:
                     best_key = cand
-                    best_j = j
+                    best = (j, s)
             if best_key is not None:
                 dp[(li, i)] = best_key
-                nxt[(li, i)] = best_j
+                nxt[(li, i)] = best
 
     if (0, 0) not in dp:
         return None
     lines: list[str] = []
     li, i = 0, 0
     while i < M and li < L:
-        j = nxt[(li, i)]
-        lines.append(_join_tokens(tokens, i, j))
+        j, s = nxt[(li, i)]
+        lines.append(s)
         i = j
         li += 1
     if i < M:
@@ -1324,13 +1397,14 @@ def _wrap_var(text: str, font, widths: list[float], allow_break: bool) -> Option
 
 def _layout_shape(text, font, inner, cx, cy, lh, allow_break, stroke_w: int = 0, scale_x: float = 1.0):
     max_n = max(1, inner.shape[0] // lh)
+    measure = _measurer(font)  # 줄 수(n)를 바꿔 가며 시도해도 같은 문자열 폭은 한 번만 잰다
     for n in range(1, max_n + 1):
         top = cy - n * lh / 2
         spans = [_span(inner, top + i * lh, lh, cx) for i in range(n)]
         if any(sp is None for sp in spans):
             continue
         eff_widths = [max(1.0, (sp[1] - 2 * stroke_w) / scale_x) for sp in spans]
-        lines = _wrap_var(text, font, eff_widths, allow_break)
+        lines = _wrap_var(text, font, eff_widths, allow_break, measure=measure)
         if lines is None:
             continue
         if len(lines) < n:  # 줄이 덜 필요하면 다시 가운데 정렬
@@ -1338,7 +1412,7 @@ def _layout_shape(text, font, inner, cx, cy, lh, allow_break, stroke_w: int = 0,
             top2 = cy - m * lh / 2
             sp2 = [_span(inner, top2 + i * lh, lh, cx) for i in range(m)]
             if all(
-                sp is not None and (font.getlength(l) + 2 * stroke_w) * scale_x <= sp[1] * 1.04
+                sp is not None and (measure(l) + 2 * stroke_w) * scale_x <= sp[1] * 1.04
                 for sp, l in zip(sp2, lines)
             ):
                 top, spans = top2, sp2
