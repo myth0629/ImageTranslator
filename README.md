@@ -29,13 +29,13 @@ python gui.py        # Windows는 run_windows.bat 더블클릭
 
 **기본 흐름**
 1. 이미지·폴더를 창에 **끌어다 놓기** (또는 `Ctrl+I`)
-2. 오른쪽에 API 키 입력 → **전체 번역(F5)** / **현재 페이지 번역(Ctrl+T)**
+2. 오른쪽 **기본 설정** 탭에 API 키 입력 → **전체 번역(F5)** / **현재 페이지 번역(Ctrl+T)**
 3. 표에서 번역문 **더블클릭 → 수정 → Enter** (Shift+Enter = 줄바꿈). 종류(말풍선/나레이션/효과음)도 더블클릭으로 변경
 4. **프로젝트 저장(Ctrl+S)** → 다음에 **열기(Ctrl+O)** 로 이어서 작업
 5. **결과 이미지 내보내기(Ctrl+E)** → 폴더에 PNG + JSON
 
 **동시 번역**
-- 설정의 **동시 번역** 값만큼 페이지를 동시에 처리 (기본 2). 무료 API는 분당 요청 제한이 있어 2~3 권장
+- **고급** 탭의 **동시 번역** 값만큼 페이지를 동시에 처리 (기본 2). 무료 API는 분당 요청 제한이 있어 2~3 권장
 - 제한(429)에 걸리면 서버가 알려준 시간만큼 기다렸다가 자동 재시도
 - 동시에 돌리면 '앞 페이지 문맥'은 바로 앞 페이지가 아직 번역 중일 수 있어, 이미 끝난 가장 가까운 앞 페이지를 씀. 말투 연결이 가장 중요하면 1로
 
@@ -57,7 +57,7 @@ python gui.py        # Windows는 run_windows.bat 더블클릭
 - 직접 적은 용어집이 자동 수집보다 우선
 - 용어집·자동 용어는 프로젝트 파일에 함께 저장 → 같은 작품 다음 화는 이전 프로젝트의 자동 용어를 복사해 오면 됨
 
-**단축키**: `Space` 원본/결과 · `Ctrl+휠` 확대 · `B` 박스 편집 · `Delete` 삭제
+**단축키**: `Space` 원본/결과 · `PgUp`/`PgDn` 이전/다음 페이지 · `Ctrl+휠` 확대 · `B` 박스 편집 · `Delete` 삭제
 
 ### 설치 / exe 빌드 (파이썬 없는 PC에서 실행)
 - **설치 파일 (추천)**: [GitHub Releases](https://github.com/myth0629/ImageTranslator/releases)에서 `ImageTranslator-Setup-v*.exe` 다운로드 후 설치 (`.mtproj` 파일 연결 포함, 관리자 권한 불필요)
@@ -106,7 +106,7 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 
 - CPU로 동작하며 한 페이지에 몇 초 걸립니다 (PC 성능에 따라 다름). LaMa는 번역문만 고칠 때는 다시 돌지 않아요.
 - 그래픽카드를 쓰려면 `pip uninstall onnxruntime` 후 `pip install onnxruntime-directml` (Windows) — 또는 `pip install -r requirements-gpu.txt`. **GitHub Releases 배포 EXE/설치 파일은 DirectML GPU 가속이 기본 포함**되며, GPU 미지원·오류 시 자동으로 CPU로 전환됩니다.
-- 설정의 **가속 장치**(`--device auto|cpu`)에서 수동으로 CPU만 쓰도록 바꿀 수 있습니다.
+- **고급** 탭의 **가속 장치**(`--device auto|cpu`)에서 수동으로 CPU만 쓰도록 바꿀 수 있습니다.
 - 감지 모델 마스크는 프로젝트 파일에 함께 저장되어, 다시 열어도 그대로 사용
 
 ## 3-3. ⚠ 표시 (그림 훼손 방지)
