@@ -279,5 +279,119 @@ class TestGeminiSchemaAndRetries(unittest.TestCase):
         self.assertEqual([(r.translation, r.kind) for r in with_sfx], [("하나", "narration"), ("둘", "sfx")])
 
 
+class TestProTypesetAndCleaning(unittest.TestCase):
+    def setUp(self):
+        self.font_path = core.find_korean_font()
+
+    def test_dp_balanced_wrap_avoids_orphan_and_handles_var_widths(self):
+        f = core._font(self.font_path, 16)
+        # Choose a width where greedy would cram first line leaving a tiny word on line 2
+        text = "가나다라 마바사아 자"
+        w1 = f.getlength("가나다라 마바사아") + 2
+        lines = core._wrap(text, f, w1, allow_break=False)
+        self.assertEqual(len(lines), 2)
+        self.assertNotEqual(lines[-1], "자", f"expected balanced wrap without 1-char orphan, got {lines}")
+
+        vlines = core._wrap_var("하나 둘 셋\n넷 다섯", f, [200.0, 200.0, 200.0], allow_break=True)
+        self.assertEqual(vlines, ["하나 둘 셋", "넷 다섯"])
+
+    def test_fit_with_scale_compresses_narrow_box(self):
+        text = "안녕하세요 반갑습니다"
+        sz_n, _, sc_n = core._fit_with_scale(text, self.font_path, 110, 80, 32)
+        self.assertIn(sc_n, (0.88, 1.0))
+        # Ensure styled/compressed drawing works for both bubble and sfx
+        canvas = Image.new("RGB", (240, 140), "white")
+        f = core._font(self.font_path, max(12, sz_n))
+        core._draw_styled_text(canvas, 120, 50, "테스트", f, (220, 30, 30), (255, 255, 255), 2, "bubble", scale_x=0.88)
+        core._draw_styled_text(canvas, 120, 100, "콰광!", f, (255, 60, 0), (255, 255, 255), 3, "sfx", scale_x=0.88)
+        self.assertEqual(canvas.size, (240, 140))
+
+    def test_source_text_color_extraction_and_cache_restore(self):
+        # Chromatic red text on white bubble -> extracted RGB
+        red_bgr = np.full((120, 200, 3), 255, dtype=np.uint8)
+        cv2.putText(red_bgr, "GO", (50, 75), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (20, 20, 220), 6)
+        r_red = core.Region(35, 20, 150, 95, "GO", "가자", "bubble")
+        core.clean_text(red_bgr, [r_red])
+        self.assertIsNotNone(r_red.text_color)
+        self.assertGreater(r_red.text_color[0], 150)
+        self.assertLess(r_red.text_color[2], 80)
+
+        # Render cache restores text_color
+        cache = {}
+        pil_red = Image.fromarray(cv2.cvtColor(red_bgr, cv2.COLOR_BGR2RGB))
+        r1 = core.Region(35, 20, 150, 95, "GO", "가자", "bubble")
+        core.render(pil_red, [r1], font_path=self.font_path, cache=cache)
+        r2 = core.Region(35, 20, 150, 95, "GO", "출발", "bubble")
+        core.render(pil_red, [r2], font_path=self.font_path, cache=cache)
+        self.assertEqual(r2.text_color, r1.text_color)
+
+        # Normal black text -> None
+        blk_bgr = np.full((120, 200, 3), 255, dtype=np.uint8)
+        cv2.putText(blk_bgr, "GO", (50, 75), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (10, 10, 10), 6)
+        r_blk = core.Region(35, 20, 150, 95, "GO", "가자", "bubble")
+        core.clean_text(blk_bgr, [r_blk])
+        self.assertIsNone(r_blk.text_color)
+
+    def test_resolve_kind_font(self):
+        fm = {"narration": self.font_path, "sfx": "C:/does/not/exist.ttf"}
+        self.assertEqual(core.resolve_kind_font("narration", "default.ttf", fm), self.font_path)
+        self.assertEqual(core.resolve_kind_font("sfx", "default.ttf", fm), "default.ttf")
+        self.assertEqual(core.resolve_kind_font("bubble", "default.ttf", fm), "default.ttf")
+
+    def test_gradient_bubble_restored_cleanly(self):
+        H, W = 120, 200
+        ys = np.linspace(0, 1, H, dtype=np.float32)[:, None]
+        grad = np.zeros((H, W, 3), dtype=np.uint8)
+        # Smooth vertical BGR gradient from (200, 220, 255) to (220, 120, 180)
+        grad[..., 0] = (200 + 20 * ys).astype(np.uint8)
+        grad[..., 1] = (220 - 100 * ys).astype(np.uint8)
+        grad[..., 2] = (255 - 75 * ys).astype(np.uint8)
+        expected_mid = grad[60, 100].copy()
+        cv2.putText(grad, "HI", (60, 75), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (20, 20, 20), 4)
+        reg = core.Region(40, 25, 145, 95, "HI", "안녕", "bubble")
+        cleaned = core.clean_text(grad, [reg])
+        self.assertEqual(reg.warn, "")
+        self.assertLess(np.abs(cleaned[60, 100].astype(int) - expected_mid.astype(int)).max(), 12)
+
+    def test_page_level_font_size_normalization(self):
+        seen_max_sizes = []
+        orig_fit = core._fit_with_scale
+        orig_shape = core._fit_shape_with_scale
+
+        def spy_fit(text, font_path, bw, bh, max_size, *a, **kw):
+            seen_max_sizes.append((text, max_size))
+            return orig_fit(text, font_path, bw, bh, max_size, *a, **kw)
+
+        def spy_shape(text, font_path, inner, max_size, *a, **kw):
+            seen_max_sizes.append((text, max_size))
+            return orig_shape(text, font_path, inner, max_size, *a, **kw)
+
+        base = np.full((300, 800, 3), 255, dtype=np.uint8)
+        regs = [
+            core.Region(20, 20, 180, 120, "a", "응", "bubble", glyph_size=20),
+            core.Region(220, 20, 420, 120, "b", "보통 대사입니다", "bubble", glyph_size=20),
+            core.Region(460, 20, 760, 180, "c", "우와아아악!", "bubble", glyph_size=40),
+        ]
+        with mock.patch.object(core, "_fit_with_scale", side_effect=spy_fit), mock.patch.object(
+            core, "_fit_shape_with_scale", side_effect=spy_shape
+        ):
+            core.typeset(base, regs, self.font_path)
+        by_txt = dict(seen_max_sizes)
+        self.assertLessEqual(by_txt["응"], 23)
+        self.assertGreater(by_txt["우와아아악!"], by_txt["응"])
+
+    def test_bubble_lobe_cache_avoids_recompute_on_text_edit(self):
+        oval = np.full((240, 320, 3), 255, dtype=np.uint8)
+        cv2.ellipse(oval, (160, 120), (110, 70), 0, 0, 360, (0, 0, 0), 4)
+        pil_oval = Image.fromarray(cv2.cvtColor(oval, cv2.COLOR_BGR2RGB))
+        cache = {}
+        r1 = core.Region(100, 80, 220, 160, "test", "안녕", "bubble")
+        r2 = core.Region(100, 80, 220, 160, "test", "수정된 대사", "bubble")
+        with mock.patch.object(core, "_bubble_lobe", wraps=core._bubble_lobe) as spy_lobe:
+            core.render(pil_oval, [r1], font_path=self.font_path, cache=cache)
+            core.render(pil_oval, [r2], font_path=self.font_path, cache=cache)
+        self.assertEqual(spy_lobe.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,9 @@ cd /d %~dp0
 for /f "delims=" %%v in ('python -c "import version; print(version.APP_VERSION)"') do set APP_VER=%%v
 if "%APP_VER%"=="" set APP_VER=0.1.0
 
-echo [1/3] Installing required packages...
-python -m pip install -r requirements.txt pyinstaller
+echo [1/3] Installing required packages (with DirectML GPU support)...
+python -m pip uninstall -y onnxruntime >nul 2>nul
+python -m pip install -r requirements-gpu.txt pyinstaller
 if errorlevel 1 goto fail
 
 echo [2/3] Building ImageTranslator v%APP_VER% exe...
