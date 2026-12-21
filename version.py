@@ -2,5 +2,5 @@
 
 APP_NAME = "ImageTranslator"
 APP_TITLE = "만화 자동 번역기"
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 GITHUB_REPO = "myth0629/ImageTranslator"
