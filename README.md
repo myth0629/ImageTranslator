@@ -5,6 +5,9 @@
 
 ## 1. 설치
 
+**Windows에서 바로 쓰기 (추천)**: [GitHub Releases](https://github.com/myth0629/ImageTranslator/releases/latest)에서 `ImageTranslator-Setup-v*.exe`를 받아 설치합니다. 파이썬이 없어도 됩니다.
+
+**소스로 실행**:
 ```bash
 pip install -r requirements.txt
 ```
@@ -14,7 +17,7 @@ Python 3.10 이상.
 
 [Google AI Studio](https://aistudio.google.com/apikey)에서 키를 발급받은 뒤 둘 중 하나:
 
-- 웹 UI의 **API 키** 칸에 붙여넣기
+- 프로그램 오른쪽 **설정** 탭(또는 웹 UI)의 **API 키** 칸에 붙여넣기. **이 PC에 API 키 기억하기**를 켜면 다음에도 유지
 - 환경변수로 설정 (Windows PowerShell: `setx GEMINI_API_KEY "키값"` → 터미널 재시작)
 
 > 키를 코드나 깃허브에 올리지 마세요. `.gitignore`에 `.env`가 들어 있습니다.
@@ -28,13 +31,28 @@ python gui.py        # Windows는 run_windows.bat 더블클릭
 ![화면](examples/gui.png)
 
 **기본 흐름**
-1. 이미지·폴더·ZIP(CBZ)을 창에 **끌어다 놓기** (또는 `Ctrl+I`). ZIP은 압축을 풀지 않고 바로 읽으므로, 저장한 프로젝트를 다시 열려면 원본 ZIP이 그대로 있어야 합니다
+1. 이미지·폴더·ZIP(CBZ)을 창에 **끌어다 놓기** (또는 `Ctrl+I`)
 2. 오른쪽 **설정** 탭에 API 키 입력 → **전체 번역(F5)** / **현재 페이지 번역(Ctrl+T)**
 3. 표에서 항목을 고르고 아래 **편집 카드**에서 번역문 수정 (바로 이미지에 반영). 표 더블클릭 편집도 그대로 됨. 검색창·**경고만** 버튼으로 항목 걸러 보기
 4. **프로젝트 저장(Ctrl+S)** → 다음에 **열기(Ctrl+O)** 로 이어서 작업
-5. **결과 이미지 내보내기(Ctrl+E)** → 저장 위치 아래 `[작가] 제목` 폴더(또는 같은 이름의 ZIP 하나)에 이미지 (+ 선택 시 JSON)
-   - 이미지 형식은 기본이 **원본과 같은 형식**(JPG → JPG, WEBP → WEBP, 그 외 PNG)이고, 무손실이 필요하면 **PNG**를 고릅니다. JPG·WEBP 원본을 PNG로 내보내면 용량이 몇 배로 커집니다
-   - 작가·제목은 원본 폴더/파일 이름(`(C99) [서클 (작가)] 제목 [언어]`, `작가 - 제목` 등)에서 뽑고, 제목이 한국어가 아니면 Gemini로 번역해 채웁니다. 창에서 고칠 수 있고 프로젝트에 저장됩니다
+5. **결과 이미지 내보내기(Ctrl+E)** → 저장 위치 아래 `[작가] 제목` 폴더(또는 같은 이름의 ZIP 하나)에 저장
+
+**ZIP 불러오기**
+- 압축을 풀지 않고 바로 읽습니다. 저장한 프로젝트를 다시 열려면 **원본 ZIP이 그대로 있어야** 합니다
+- 하위 폴더까지 읽어 폴더별 숫자 순서로 정렬하고, 여러 개를 넣으면 ZIP별로 이어 붙입니다
+- 손상되거나 암호가 걸린 ZIP은 열 수 없습니다. 폴더를 넣을 때 그 안의 ZIP은 읽지 않으니 직접 넣어 주세요
+
+**페이지 골라서 작업 · 제외**
+- 왼쪽 페이지 목록에서 **Ctrl/Shift+클릭**으로 여러 장을 고르고 우클릭하면 고른 페이지만 번역·박스 찾기, 작업에서 제외, 제거를 할 수 있습니다
+- **작업에서 제외**한 페이지(표지, 그림만 있는 페이지 등)는 전체 번역·박스 찾기·박스 기준 번역에서 건너뜁니다. 직접 골라 실행하는 것은 가능하고, 제외 상태는 프로젝트에 저장됩니다
+- 제외한 페이지는 내보낼 때 **원본 파일이 그대로** 들어갑니다 (이미 번역한 페이지도 마찬가지)
+
+**내보내기**
+- **저장 방식**: 폴더 또는 ZIP 파일 하나. 박스 정보(JSON)를 함께 저장할 수 있습니다
+- **이미지 형식**: 기본은 **원본과 같은 형식**(JPG → JPG, WEBP → WEBP, 그 외 PNG)입니다. 무손실이 필요하면 **PNG**를 고르세요. JPG·WEBP 원본은 PNG로 내보내면 용량이 몇 배로 커질 수 있습니다
+- **작가·제목**: 원본 폴더·ZIP·파일 이름(`(C99) [서클 (작가)] 제목 [언어]`, `작가 - 제목` 등)에서 뽑고, 제목이 한국어가 아니면 Gemini로 번역해 채웁니다. 창에서 고칠 수 있고 프로젝트에 저장됩니다
+- 번역하지도 제외하지도 않은 페이지는 결과에서 빠집니다
+- 원본 이미지 폴더나 원본 ZIP을 덮어쓰게 되는 위치로는 내보내지 않습니다
 
 **동시 번역**
 - **설정** 탭 **번역 & 감지 엔진**의 **동시 번역** 값만큼 페이지를 동시에 처리 (기본 2). 무료 API는 분당 요청 제한이 있어 2~3 권장
@@ -75,10 +93,8 @@ python gui.py        # Windows는 run_windows.bat 더블클릭
 - **원본 | 분할 | 결과**: 분할은 가운데 선을 끌어 원본과 결과를 겹쳐 비교
 - 테마: 툴바 ☀/☾ 버튼 또는 **보기** 메뉴에서 다크/라이트 전환
 - 왼쪽 페이지 목록은 **전체 / 대기 / 완료 / 주의** 필터 지원
-- 페이지 목록에서 **Ctrl/Shift+클릭**으로 여러 장을 고르고 우클릭하면 고른 페이지만 번역·박스 찾기, **작업에서 제외**, 제거를 할 수 있음
-- **작업에서 제외**한 페이지(표지, 그림만 있는 페이지 등)는 전체 번역·박스 찾기·박스 기준 번역에서 건너뛰고, 내보낼 때는 이미 번역했더라도 원본 파일이 그대로 들어감. 직접 골라 실행하는 것은 가능하고, 제외 상태는 프로젝트에 저장됨
 
-**단축키**: `Space` 원본/결과 · `PgUp`/`PgDn` 이전/다음 페이지 · `Ctrl+휠` 또는 `Ctrl+=`/`Ctrl+-` 확대·축소 · `B` 박스 편집 · `Delete` 삭제
+**단축키**: `Space` 원본/결과 · `PgUp`/`PgDn` 또는 `Alt+←`/`Alt+→` 이전/다음 페이지 · `Ctrl+휠` 또는 `Ctrl+=`/`Ctrl+-` 확대·축소 · `B` 박스 편집 · `Delete` 박스 삭제 · `Ctrl+Z`/`Ctrl+Y` 실행 취소/다시 실행
 
 ### 설치 / exe 빌드 (파이썬 없는 PC에서 실행)
 - **설치 파일 (추천)**: [GitHub Releases](https://github.com/myth0629/ImageTranslator/releases)에서 `ImageTranslator-Setup-v*.exe` 다운로드 후 설치 (`.mtproj` 파일 연결 포함, 관리자 권한 불필요)
@@ -87,8 +103,8 @@ python gui.py        # Windows는 run_windows.bat 더블클릭
 - **직접 빌드**: `build_exe.bat` 실행 → `dist\ImageTranslator\ImageTranslator.exe` (Inno Setup 6가 설치되어 있으면 `dist\release\ImageTranslator-Setup-v*.exe`까지 생성)
 - **자동 빌드·릴리스 (CI/CD)**: `main` 푸시/PR마다 테스트 실행, `v*` 태그 푸시 시 EXE·포터블 ZIP·설치 파일·`SHA256SUMS.txt`를 빌드해 GitHub Release에 자동 배포
   ```bash
-  git tag v0.1.0
-  git push origin v0.1.0
+  git tag vX.Y.Z          # version.py의 APP_VERSION도 같은 값으로
+  git push origin vX.Y.Z
   ```
 (폰트를 바꾸려면 설치 폴더의 `fonts` 폴더에 넣으면 됩니다.)
 
@@ -101,6 +117,7 @@ python cli.py translate ./원본 --detector local --lama  # 로컬 감지 + LaMa
 python cli.py translate ./원본 --workers 3              # 3페이지씩 동시에
 python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON 고친 뒤 다시 그리기
 ```
+이미지 파일이나 폴더만 받고(ZIP 불가), 결과는 항상 PNG + JSON으로 저장합니다. 전체 옵션은 `python cli.py translate --help`.
 
 ### 웹 UI (선택)
 `pip install gradio` 후 `python app.py`
@@ -122,17 +139,17 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 
 | 옵션 | 모델 | 효과 |
 |---|---|---|
-| **위치 찾기 → 로컬 감지 모델** | comic-text-detector (95MB) | 글자 위치·글자 픽셀을 PC에서 정확히 찾음 → 박스 어긋남 감소, 원문이 더 깔끔하게 지워짐. Gemini는 번호 붙은 박스를 페이지째 보고 **번역만** 함(문맥 유지). 텍스트만 모드에서도 그림 위 글자까지 찾음 |
+| **위치 찾기 → 로컬 감지 모델** | comic-text-and-bubble-detector (44MB) + comic-text-detector (95MB) | 글자 위치·글자 픽셀을 PC에서 정확히 찾음 → 박스 어긋남 감소, 원문이 더 깔끔하게 지워짐. Gemini는 번호 붙은 박스를 페이지째 보고 **번역만** 함(문맥 유지). 텍스트만 모드에서도 그림 위 글자까지 찾음 |
 | **LaMa로 그림 위 글자 지우기** | LaMa (208MB) | 효과음·그림 위 글자를 지운 자리를 스크린톤·배경까지 자연스럽게 복원. 말풍선은 기존처럼 배경색 채움 |
 
 - CPU로 동작하며 한 페이지에 몇 초 걸립니다 (PC 성능에 따라 다름). LaMa는 번역문만 고칠 때는 다시 돌지 않아요.
 - 그래픽카드를 쓰려면 `pip uninstall onnxruntime` 후 `pip install onnxruntime-directml` (Windows) — 또는 `pip install -r requirements-gpu.txt`. **GitHub Releases 배포 EXE/설치 파일은 DirectML GPU 가속이 기본 포함**되며, GPU 미지원·오류 시 자동으로 CPU로 전환됩니다.
-- **설정** 탭의 **가속 장치**(`--device auto|cpu`)에서 수동으로 CPU만 쓰도록 바꿀 수 있습니다.
+- **설정** 탭의 **가속 장치**(명령줄은 `--device auto|gpu|cpu`)에서 수동으로 CPU만 쓰도록 바꿀 수 있습니다.
 - 감지 모델 마스크는 프로젝트 파일에 함께 저장되어, 다시 열어도 그대로 사용
 
-## 3-3. ⚠ 표시 (그림 훼손 방지)
+## 3-3. 주의 표시 (그림 훼손 방지)
 
-자동으로 지우다가 그림을 망칠 수 있는 경우, **원본을 그대로 두고** 표·페이지 목록에 ⚠로 표시합니다. 빨간 줄에 마우스를 올리면 이유가 나와요.
+자동으로 지우다가 그림을 망칠 수 있는 경우, **원본을 그대로 두고** 페이지 목록에 `주의 N`, 표에 빨간 줄로 표시합니다. 빨간 줄에 마우스를 올리면 이유가 나와요.
 
 | 표시 | 원인 | 해결 |
 |---|---|---|
@@ -142,7 +159,7 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 
 ## 4. 번역 품질 올리기 — 용어집
 
-`--glossary` 파일이나 웹 UI 칸에 자유롭게 적으면 프롬프트에 그대로 들어갑니다.
+프로그램의 **용어집** 탭, 웹 UI 칸, 명령줄 `--glossary` 파일에 자유롭게 적으면 프롬프트에 그대로 들어갑니다.
 ```
 ルフィ = 루피
 ゾロ = 조로
@@ -161,10 +178,14 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 
 ## 6. 모델
 
-기본값은 `gemini-3.7-flash`. 웹 UI 드롭다운이나 `--model`로 바꿀 수 있고, 목록에 없는 모델명도 직접 입력 가능합니다.
+기본값은 `gemini-3.7-flash`. **설정** 탭의 **모델**(웹 UI는 드롭다운, 명령줄은 `--model`)에서 바꿀 수 있고, 목록에 없는 모델명도 직접 입력 가능합니다.
 - `gemini-4-hydrogen`: 빠르고 저렴한 Gemini 4 기본형
 - `gemini-4-neon`: 더 깊은 추론, 느리고 단가 약 2배 — 말투·문맥이 까다로운 작품에
 - Flash 계열: 속도·비용 우선
+
+비용·속도 조절 (설정 탭 / 명령줄):
+- **사고 강도** (`--thinking-level`): 낮출수록 빠르고 저렴
+- **요금 티어** (`--service-tier flex`): 50% 할인, 대신 응답이 늦어질 수 있음
 
 ## 7. 구조
 
