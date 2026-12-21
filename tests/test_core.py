@@ -319,7 +319,8 @@ class TestGeminiSchemaAndRetries(unittest.TestCase):
         from google.genai import types
 
         self.assertIsNone(core._service_tier_value("standard"))
-        self.assertEqual(core._service_tier_value("flex"), types.ServiceTier.FLEX)
+        flex = getattr(types.ServiceTier, "FLEX", None) or types.ServiceTier.SERVICE_TIER_FLEX
+        self.assertEqual(core._service_tier_value("flex"), flex)
 
         seen_cfgs = []
 
@@ -359,7 +360,7 @@ class TestGeminiSchemaAndRetries(unittest.TestCase):
                 client, "gemini-helium", ["x"], dict, log=logs.append, service_tier="flex", usage_out=usage
             )
         self.assertEqual(out, {"ok": True})
-        self.assertEqual(seen_cfgs[0].service_tier, types.ServiceTier.FLEX)
+        self.assertEqual(seen_cfgs[0].service_tier, flex)
         self.assertIsNone(seen_cfgs[1].service_tier)
         self.assertEqual(usage["prompt"], 2000)
         self.assertEqual(usage["output"], 500)
@@ -611,3 +612,66 @@ class TestProTypesetAndCleaning(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCropMediaResolution(unittest.TestCase):
+    def test_crops_sent_at_low_resolution_page_at_default(self):
+        from google.genai import types
+
+        crop = core._jpeg_part(Image.new("RGB", (40, 40), "white"), core.CROP_MEDIA_RESOLUTION)
+        page = core._jpeg_part(Image.new("RGB", (40, 40), "white"))
+        self.assertEqual(crop.media_resolution.level, types.PartMediaResolutionLevel.MEDIA_RESOLUTION_LOW)
+        self.assertIsNone(page.media_resolution)
+        self.assertEqual(crop.inline_data.mime_type, "image/jpeg")
+
+    def test_translate_crops_uses_low_resolution(self):
+        from google.genai import types
+
+        seen = {}
+
+        def fake_call(client, model, contents, *a, **k):
+            seen["parts"] = [c for c in contents if not isinstance(c, str)]
+            return core._CropPage(items=[])
+
+        img = Image.new("RGB", (200, 200), "white")
+        with mock.patch.object(core, "_client"), mock.patch.object(core, "_call_gemini", side_effect=fake_call):
+            core.translate_crops(img, [(10, 10, 60, 60), (100, 100, 150, 150)], "k")
+        self.assertEqual(len(seen["parts"]), 2)
+        self.assertTrue(
+            all(p.media_resolution.level == types.PartMediaResolutionLevel.MEDIA_RESOLUTION_LOW for p in seen["parts"])
+        )
+
+    def test_falls_back_when_model_rejects_media_resolution(self):
+        sent = []
+
+        class M:
+            def generate_content(self, **kw):
+                sent.append(kw["contents"])
+                if len(sent) == 1:
+                    raise RuntimeError("400 INVALID_ARGUMENT: media_resolution is not supported for this model")
+                return type("R", (), {"prompt_feedback": None, "candidates": [], "parsed": {"ok": 1}, "text": ""})()
+
+        logs = []
+        part = core._jpeg_part(Image.new("RGB", (20, 20), "white"), "low")
+        client = type("C", (), {"models": M()})()
+        out = core._call_gemini(client, "m", ["[1]", part, "prompt"], dict, log=logs.append)
+        self.assertEqual(out, {"ok": 1})
+        self.assertIsNotNone(sent[0][1].media_resolution)
+        self.assertIsNone(sent[1][1].media_resolution)
+        self.assertTrue(any("해상도" in m for m in logs))
+
+
+class TestServiceTierEnumNames(unittest.TestCase):
+    def test_supports_old_and_new_enum_member_names(self):
+        import enum
+
+        Old = enum.Enum("ServiceTier", {"SERVICE_TIER_FLEX": "flex", "SERVICE_TIER_STANDARD": "standard"})
+        New = enum.Enum("ServiceTier", {"FLEX": "flex", "STANDARD": "standard"})
+        Bare = enum.Enum("ServiceTier", {"STANDARD": "standard"})
+        from google.genai import types
+
+        for cls, want in ((Old, "SERVICE_TIER_FLEX"), (New, "FLEX")):
+            with mock.patch.object(types, "ServiceTier", cls):
+                self.assertEqual(core._service_tier_value("flex"), cls[want])
+        with mock.patch.object(types, "ServiceTier", Bare):
+            self.assertIsNone(core._service_tier_value("flex"))  # 경고 후 표준으로 요청

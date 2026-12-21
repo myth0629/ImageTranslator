@@ -276,11 +276,11 @@ def _service_tier_value(tier: Optional[str]):
     enum_cls = getattr(types, "ServiceTier", None)
     if enum_cls is None:
         return None
-    if norm == "flex":
-        return enum_cls.FLEX
-    if norm == "priority":
-        return enum_cls.PRIORITY
-    return None
+    if norm not in ("flex", "priority"):
+        return None
+    # SDK 1.69는 SERVICE_TIER_FLEX, 1.71 이상은 FLEX
+    up = norm.upper()
+    return getattr(enum_cls, up, None) or getattr(enum_cls, f"SERVICE_TIER_{up}", None)
 
 
 def _record_usage(resp, usage_out: Optional[dict]) -> None:
@@ -318,6 +318,7 @@ def _call_gemini(
     use_tier = _service_tier_value(service_tier) is not None
     if not use_tier and (service_tier or "").strip().lower() not in ("", "standard") and log:
         log(f"설치된 google-genai가 service_tier='{service_tier}'를 지원하지 않아 표준 요금으로 요청합니다 (1.69 이상 필요).")
+    use_media_res = any(getattr(c, "media_resolution", None) is not None for c in contents)
     last_err: Exception | None = None
     attempt = rate_waits = 0
     while attempt < retries:
@@ -363,6 +364,14 @@ def _call_gemini(
             raise
         except Exception as e:
             msg = str(e).lower()
+            if use_media_res and "media_resolution" in msg.replace(" ", "_") and (
+                "400" in msg or "invalid" in msg or "not supported" in msg or "unsupported" in msg
+            ):
+                use_media_res = False  # 이미지별 해상도 지정을 거부하는 모델이면 기본 해상도로 다시
+                contents = _without_media_resolution(contents)
+                if log:
+                    log(f"모델({model})이 이미지별 해상도 지정을 지원하지 않아 기본 해상도로 재시도합니다.")
+                continue
             if use_safety and "safety" in msg and ("400" in msg or "invalid" in msg):
                 use_safety = False  # 이 모델이 안전 설정을 거부하면 설정 없이 다시
                 continue
@@ -404,12 +413,33 @@ def _call_gemini(
     raise RuntimeError(f"Gemini 호출 실패: {last_err}")
 
 
-def _jpeg_part(img: Image.Image):
+# 말풍선만 잘라 보내는 작은 이미지의 해상도. Gemini 3 이상은 이미지 1장마다 정해진 토큰을 매기므로
+# (기본 약 1,120 · low 약 280) 여러 장을 보내는 잘라 보내기는 low로 입력 토큰을 약 1/4로 줄인다.
+CROP_MEDIA_RESOLUTION = "low"
+
+
+def _jpeg_part(img: Image.Image, media_resolution: Optional[str] = None):
     from google.genai import types
 
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format="JPEG", quality=95)
-    return types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
+    blob = types.Blob(data=buf.getvalue(), mime_type="image/jpeg")
+    level = getattr(types, "PartMediaResolutionLevel", None)
+    if media_resolution and level is not None and hasattr(types, "PartMediaResolution"):
+        lv = getattr(level, f"MEDIA_RESOLUTION_{media_resolution.upper()}", None)
+        if lv is not None:
+            return types.Part(inline_data=blob, media_resolution=types.PartMediaResolution(level=lv))
+    return types.Part(inline_data=blob)
+
+
+def _without_media_resolution(contents: list) -> list:
+    """이미지별 해상도 지정을 지원하지 않는 모델용: 지정을 뺀 사본"""
+    out = []
+    for c in contents:
+        if getattr(c, "media_resolution", None) is not None and hasattr(c, "model_copy"):
+            c = c.model_copy(update={"media_resolution": None})
+        out.append(c)
+    return out
 
 
 def _names(raw) -> list[tuple[str, str]]:
@@ -573,7 +603,7 @@ def translate_crops(
         crop = image.crop((max(0, x1 - p), max(0, y1 - p), min(W, x2 + p), min(H, y2 + p)))
         if crop.height < 96 and crop.width < 96:  # 작은 글자는 키워서 인식률 향상
             crop = crop.resize((crop.width * 2, crop.height * 2), Image.LANCZOS)
-        contents += [f"[{i}]", _jpeg_part(crop)]
+        contents += [f"[{i}]", _jpeg_part(crop, CROP_MEDIA_RESOLUTION)]
     contents.append(
         CROP_PROMPT.format(
             order_clause=_order_clause(rtl),
