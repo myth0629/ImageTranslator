@@ -230,6 +230,7 @@ class Page:
         self.name = Path(path).name
         with Image.open(path) as im:
             self.size = im.size
+            self.src_format = im.format or ""  # 확장자가 아니라 실제 형식 (내보내기 때 사용)
         self.thumb: Image.Image | None = None
         self._image: Image.Image | None = None
         self._pinned = False
@@ -1290,13 +1291,29 @@ class RenderWorker(QThread):
             self.failed.emit(self.gen, self.page, str(e))
 
 
+def encode_export(img: Image.Image, src_format: str, image_format: str = "source") -> tuple[bytes, str]:
+    """내보낼 이미지를 인코딩해 (바이트, 확장자)를 돌려준다.
+
+    image_format이 "source"면 원본과 같은 형식(JPG·WEBP, 그 외는 PNG), "png"면 항상 PNG.
+    손실 압축된 원본을 PNG로 저장하면 용량이 몇 배로 커진다."""
+    buf = io.BytesIO()
+    if image_format == "source" and src_format in ("JPEG", "MPO"):
+        # 색 글자 가장자리가 번지지 않게 색상 해상도는 줄이지 않는다 (4:4:4)
+        img.convert("RGB").save(buf, "JPEG", quality=95, subsampling=0, optimize=True)
+        return buf.getvalue(), ".jpg"
+    if image_format == "source" and src_format == "WEBP":
+        img.convert("RGB").save(buf, "WEBP", quality=95)
+        return buf.getvalue(), ".webp"
+    # 압축 단계 3: 기본 6보다 저장이 약 40% 빠르고 파일은 5% 정도만 큼
+    img.save(buf, "PNG", compress_level=3)
+    return buf.getvalue(), ".png"
+
+
 class ExportWorker(QThread):
     """내보내기를 백그라운드에서 수행한다.
 
-    아직 그려지지 않은 페이지는 여러 장을 동시에 그리고(PNG 인코딩 포함), 순서대로
+    아직 그려지지 않은 페이지는 여러 장을 동시에 그리고(이미지 인코딩 포함), 순서대로
     폴더 또는 zip 한 파일에 저장한다. zip은 임시 파일에 쓴 뒤 다 끝나면 이름을 바꾼다."""
-
-    PNG_LEVEL = 3  # 기본 6보다 저장이 약 40% 빠르고 파일은 5% 정도만 큼
 
     progress = Signal(int, int)
     done = Signal(int, str)
@@ -1313,6 +1330,7 @@ class ExportWorker(QThread):
         as_zip: bool = False,
         include_json: bool = True,
         workers: int | None = None,
+        image_format: str = "source",
     ):
         super().__init__()
         self.pages = pages
@@ -1323,14 +1341,15 @@ class ExportWorker(QThread):
         self.active_page = active_page
         self.as_zip = as_zip
         self.include_json = include_json
+        self.image_format = image_format  # "source"(원본과 같은 형식) 또는 "png"
         self.workers = workers or max(1, min(4, (os.cpu_count() or 2) // 2))
         self._stop_event = threading.Event()
 
     def stop(self):
         self._stop_event.set()
 
-    def _prepare(self, p: Page) -> tuple[bytes, str] | None:
-        """한 페이지를 (필요하면) 그리고 PNG 바이트와 JSON 텍스트를 만든다. 작업 스레드에서 실행"""
+    def _prepare(self, p: Page) -> tuple[bytes, str, str] | None:
+        """한 페이지를 (필요하면) 그리고 이미지 바이트, 확장자, JSON 텍스트를 만든다. 작업 스레드에서 실행"""
         if self._stop_event.is_set():
             return None
         img = p.result
@@ -1339,8 +1358,7 @@ class ExportWorker(QThread):
             p.result = img
         if img is None:
             return None
-        buf = io.BytesIO()
-        img.save(buf, "PNG", compress_level=self.PNG_LEVEL)
+        data, ext = encode_export(img, p.src_format, self.image_format)
         js = ""
         if self.include_json:
             js = json.dumps(
@@ -1348,7 +1366,7 @@ class ExportWorker(QThread):
                 ensure_ascii=False,
                 indent=2,
             )
-        return buf.getvalue(), js
+        return data, ext, js
 
     def run(self):
         tmp_zip: Path | None = None
@@ -1360,7 +1378,7 @@ class ExportWorker(QThread):
             if self.as_zip:
                 self.target.parent.mkdir(parents=True, exist_ok=True)
                 tmp_zip = self.target.with_name(self.target.name + ".part")
-                zf = zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_STORED)  # PNG는 이미 압축됨
+                zf = zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_STORED)  # 이미지는 이미 압축됨
             else:
                 self.target.mkdir(parents=True, exist_ok=True)
             with ThreadPoolExecutor(max_workers=self.workers) as pool:
@@ -1382,14 +1400,14 @@ class ExportWorker(QThread):
                         pending.append((nxt, pool.submit(self._prepare, nxt[1])))
                     self.progress.emit(i, total)
                     if res is not None:
-                        png, js = res
+                        data, ext, js = res
                         stem = unique_stem(p.name, used_stems)
                         if zf is not None:
-                            zf.writestr(f"{stem}.png", png)
+                            zf.writestr(f"{stem}{ext}", data)
                             if js:
                                 zf.writestr(f"{stem}.json", js, compress_type=zipfile.ZIP_DEFLATED)
                         else:
-                            (self.target / f"{stem}.png").write_bytes(png)
+                            (self.target / f"{stem}{ext}").write_bytes(data)
                             if js:
                                 (self.target / f"{stem}.json").write_text(js, encoding="utf-8")
                         saved += 1
@@ -1434,10 +1452,11 @@ class TitleWorker(QThread):
 
 
 class ExportDialog(QDialog):
-    """내보내기 옵션: 저장 위치, 작가·제목(폴더/zip 이름), 폴더 또는 zip, JSON 포함"""
+    """내보내기 옵션: 저장 위치, 작가·제목(폴더/zip 이름), 폴더 또는 zip, 이미지 형식, JSON 포함"""
 
     def __init__(self, parent, out_dir: str, author: str, title: str, source_title: str, need_translate: bool,
-                 as_zip: bool, include_json: bool, api_key: str | None, model: str):
+                 as_zip: bool, include_json: bool, api_key: str | None, model: str,
+                 image_format: str = "source"):
         super().__init__(parent)
         self.setWindowTitle("결과 내보내기")
         self.setMinimumWidth(520)
@@ -1469,7 +1488,13 @@ class ExportDialog(QDialog):
         fmt_row.addWidget(self.rb_folder)
         fmt_row.addWidget(self.rb_zip)
         fmt_row.addStretch(1)
-        form.addRow("형식", fmt_row)
+        form.addRow("저장 방식", fmt_row)
+        self.cb_image_format = QComboBox()
+        self.cb_image_format.addItem("원본과 같은 형식 (용량 작음)", "source")
+        self.cb_image_format.addItem("PNG (무손실, 용량 큼)", "png")
+        self.cb_image_format.setCurrentIndex(max(0, self.cb_image_format.findData(image_format)))
+        self.cb_image_format.setToolTip("원본이 JPG면 JPG, WEBP면 WEBP로 저장합니다. 그 밖의 원본은 PNG로 저장합니다.")
+        form.addRow("이미지 형식", self.cb_image_format)
         self.chk_json = QCheckBox("박스 정보(JSON)도 함께 저장")
         self.chk_json.setChecked(include_json)
         form.addRow("", self.chk_json)
@@ -4164,12 +4189,23 @@ class MainWindow(QMainWindow):
             include_json=str(self.settings.value("export_json", "true")).lower() == "true",
             api_key=self.ed_key.text().strip() or None,
             model=self.cb_model.currentText().strip() or DEFAULT_MODEL,
+            image_format=str(self.settings.value("export_format", "source")),
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        target = dlg.target()
+        if not dlg.rb_zip.isChecked() and any(Path(p.path).resolve().parent == target.resolve() for p in self.pages):
+            # 같은 형식으로 저장하면 파일 이름까지 같아 원본을 덮어쓰게 된다
+            QMessageBox.warning(
+                self,
+                "내보내기",
+                f"원본 이미지가 들어 있는 폴더라서 원본을 덮어쓸 수 있습니다.\n저장 위치나 제목을 바꿔 주세요.\n{target}",
+            )
             return
         self.settings.setValue("out_dir", dlg.ed_dir.text().strip())
         self.settings.setValue("export_zip", dlg.rb_zip.isChecked())
         self.settings.setValue("export_json", dlg.chk_json.isChecked())
+        self.settings.setValue("export_format", dlg.cb_image_format.currentData())
         new_meta = {
             "source": guess_work_source([p.path for p in self.pages]),
             "author": dlg.ed_author.text().strip(),
@@ -4178,7 +4214,6 @@ class MainWindow(QMainWindow):
         if new_meta != self.export_meta:
             self.export_meta = new_meta
             self.mark_dirty()
-        target = dlg.target()
         self.export_worker = ExportWorker(
             done,
             target,
@@ -4188,6 +4223,7 @@ class MainWindow(QMainWindow):
             self.page(),
             as_zip=dlg.rb_zip.isChecked(),
             include_json=dlg.chk_json.isChecked(),
+            image_format=dlg.cb_image_format.currentData(),
         )
         self.progress.setRange(0, len(done))
         self.progress.setValue(0)

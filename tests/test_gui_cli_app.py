@@ -286,6 +286,68 @@ class TestGUI(unittest.TestCase):
             self.assertEqual(zf.namelist(), ["async.png"])
         self.assertFalse((out_dir / "[작가] 제목.zip.part").exists())
 
+    def _export(self, out_dir, title, setup=lambda dlg: None):
+        self.win.export_meta = {
+            "source": gui.guess_work_source([pg.path for pg in self.win.pages]), "author": "", "title": title,
+        }
+
+        def accept(dlg):
+            dlg.ed_dir.setText(str(out_dir))
+            setup(dlg)
+            return gui.QDialog.DialogCode.Accepted
+
+        self.win.export_worker = None
+        with mock.patch.object(gui.ExportDialog, "exec", accept):
+            self.win.export_results()
+        if self.win.export_worker is not None:
+            self.assertTrue(self.win.export_worker.wait(5000))
+            self.qtapp.processEvents()
+
+    def test_export_image_format(self):
+        src = self.td / "src_fmt"
+        src.mkdir()
+        img = Image.new("RGB", (64, 48), "white")
+        img.save(src / "a.jpg", "JPEG")
+        img.save(src / "b.webp", "WEBP")
+        img.save(src / "c.png", "PNG")
+        img.save(src / "d.jpg", "PNG")  # 확장자와 실제 형식이 다른 파일
+        self.win.add_paths([str(src)])
+        for pg in self.win.pages:
+            pg.regions = [core.Region(5, 5, 30, 25, "hi", "안녕", "bubble")]
+            pg.status = gui.Page.DONE
+
+        def pick(fmt, as_zip=False):
+            def setup(dlg):
+                (dlg.rb_zip if as_zip else dlg.rb_folder).setChecked(True)
+                dlg.cb_image_format.setCurrentIndex(dlg.cb_image_format.findData(fmt))
+                self.assertEqual(dlg.rb_zip.isChecked(), as_zip)
+                dlg.chk_json.setChecked(False)
+            return setup
+
+        def formats(d):
+            out = {}
+            for f in d.iterdir():
+                with Image.open(f) as im:
+                    out[f.name] = im.format
+            return out
+
+        self._export(self.td, "same", pick("source"))
+        self.assertEqual(formats(self.td / "same"), {"a.jpg": "JPEG", "b.webp": "WEBP", "c.png": "PNG", "d.png": "PNG"})
+        self._export(self.td, "lossless", pick("png"))
+        self.assertEqual(set(formats(self.td / "lossless").values()), {"PNG"})
+        self.assertEqual(self.win.settings.value("export_format"), "png")
+        self._export(self.td, "zipped", pick("source", True))
+        with zipfile.ZipFile(self.td / "zipped.zip") as zf:
+            self.assertEqual(zf.namelist(), ["a.jpg", "b.webp", "c.png", "d.png"])
+
+        # 저장 폴더가 원본 폴더면 덮어쓰지 않고 중단
+        before = (src / "a.jpg").read_bytes()
+        with mock.patch("gui.QMessageBox.warning") as warn:
+            self._export(self.td, "src_fmt", pick("source"))
+        warn.assert_called_once()
+        self.assertIsNone(self.win.export_worker)
+        self.assertEqual((src / "a.jpg").read_bytes(), before)
+
     def test_export_dialog_translates_foreign_title(self):
         d = self.td / "[山田] 夏の終わり [Digital]"
         d.mkdir()
