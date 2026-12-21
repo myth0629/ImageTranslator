@@ -374,6 +374,32 @@ class TestGUI(unittest.TestCase):
         self.assertEqual(self.win.view._last_fit_mode, "height")
         self.assertTrue(self.win.btn_fit_height.isChecked())
 
+    def test_tall_webtoon_auto_fits_width_but_keeps_preference(self):
+        tall = Image.new("RGB", (800, 6000), "white")
+        normal = Image.new("RGB", (800, 1200), "white")
+        self.win.resize(1280, 800)
+        self.win.show()
+        self.qtapp.processEvents()
+        view = self.win.view
+        view.fit_height()
+        self.assertEqual(view._last_fit_mode, "height")
+        view.set_image(tall, keep_view=False)
+        self.qtapp.processEvents()
+        vw = max(16, view.viewport().width() - gui.ImageView.FIT_PADDING)
+        self.assertEqual(view.fit_mode, "width")  # 6% 로 줄이지 않고 폭 맞춤
+        self.assertAlmostEqual(view.current_zoom(), vw / 800.0, delta=0.02)
+        self.assertEqual(view._last_fit_mode, "height")  # 사용자가 고른 모드는 그대로
+        self.win.resize(1100, 800)  # 창 크기를 바꿔도 자동 폭 맞춤 유지
+        self.qtapp.processEvents()
+        self.assertEqual(view.fit_mode, "width")
+        vw = max(16, view.viewport().width() - gui.ImageView.FIT_PADDING)
+        self.assertAlmostEqual(view.current_zoom(), vw / 800.0, delta=0.02)
+        view.set_image(normal, keep_view=False)  # 일반 페이지는 다시 세로 맞춤
+        self.assertEqual(view.fit_mode, "height")
+        view.set_image(tall, keep_view=True)
+        view.fit_height()  # 직접 고르면 긴 이미지도 세로 맞춤 허용
+        self.assertEqual(view.fit_mode, "height")
+
     def test_split_compare_theme_detail_editor_and_filters(self):
         # Empty state initially
         self.assertEqual(self.win.canvas_stack.currentIndex(), 0)

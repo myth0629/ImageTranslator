@@ -9,7 +9,6 @@ import base64
 import ctypes
 import json
 import os
-import re
 import sys
 import tempfile
 import threading
@@ -544,6 +543,7 @@ class ImageView(QGraphicsView):
     MIN_ZOOM = 0.05
     MAX_ZOOM = 16.0
     FIT_PADDING = 24
+    TALL_RATIO = 2.0  # 높이가 폭의 이 배수를 넘는 웹툰은 자동 맞춤 시 폭 맞춤
 
     def __init__(self):
         super().__init__()
@@ -580,6 +580,7 @@ class ImageView(QGraphicsView):
         self._pan_start = None
         self.fit_mode: str = "height"
         self._last_fit_mode: str = "height"
+        self._auto_width = False
         self._refitting = False
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
@@ -648,6 +649,7 @@ class ImageView(QGraphicsView):
         return float(self.transform().m11() or 1.0)
 
     def _apply_scale(self, scale: float, mode: str, center_top: bool = False):
+        self._auto_width = False
         r = self.scene().sceneRect()
         if r.width() <= 0 or r.height() <= 0:
             self.fit_mode = mode
@@ -711,8 +713,20 @@ class ImageView(QGraphicsView):
         else:
             self.fit_height()
 
+    def _is_tall(self) -> bool:
+        r = self.scene().sceneRect()
+        return r.width() > 0 and r.height() > r.width() * self.TALL_RATIO
+
     def apply_fit(self):
-        self.set_fit_mode(self._last_fit_mode)
+        """선택한 맞춤 모드 적용. 세로로 긴 웹툰은 세로/화면 맞춤이면 글자가 안 보일 만큼 작아지므로
+        자동으로 폭 맞춤으로 보여 준다 (사용자가 고른 모드는 그대로 기억)."""
+        pref = self._last_fit_mode
+        if pref in ("height", "page") and self._is_tall():
+            self.fit_width()
+            self._last_fit_mode = pref
+            self._auto_width = True
+            return
+        self.set_fit_mode(pref)
 
     def zoom_reset(self):
         self._apply_scale(1.0, "free", center_top=False)
@@ -729,6 +743,7 @@ class ImageView(QGraphicsView):
             adj = target / cur
             self.scale(adj, adj)
         self.fit_mode = "free"
+        self._auto_width = False
         self.zoom_changed.emit(self.current_zoom())
         self.fit_mode_changed.emit("free")
 
@@ -746,7 +761,10 @@ class ImageView(QGraphicsView):
                 else:
                     want = min(vw / r.width(), vh / r.height())
                 if abs(want - self.current_zoom()) > 0.008:
-                    self.set_fit_mode(self.fit_mode)
+                    if getattr(self, "_auto_width", False):
+                        self.apply_fit()
+                    else:
+                        self.set_fit_mode(self.fit_mode)
 
     def highlight(self, r: Region | None):
         if r is None or self.edit_mode:
