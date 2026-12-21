@@ -28,7 +28,9 @@ RestartApplications=yes
 ChangesAssociations=yes
 
 [Languages]
+#if FileExists(CompilerPath + "Languages\Korean.isl")
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+#endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]

@@ -233,11 +233,23 @@ class TestGUI(unittest.TestCase):
 
 class TestCLI(unittest.TestCase):
     def test_missing_input_exits_nonzero(self):
-        r = subprocess.run([sys.executable, "cli.py", "translate", "nonexistent_dir_xyz"], capture_output=True, text=True)
+        r = subprocess.run(
+            [sys.executable, "cli.py", "translate", "nonexistent_dir_xyz"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         self.assertNotEqual(r.returncode, 0)
 
     def test_help_lists_direction_and_skip_existing(self):
-        r = subprocess.run([sys.executable, "cli.py", "translate", "--help"], capture_output=True, text=True)
+        r = subprocess.run(
+            [sys.executable, "cli.py", "translate", "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         self.assertEqual(r.returncode, 0)
         self.assertIn("--direction", r.stdout)
         self.assertIn("--skip-existing", r.stdout)

@@ -43,7 +43,9 @@ jobs:
             $ver = (python -c "import version; print(version.APP_VERSION)").Trim()
           }
           if (-not $ver) { throw "Failed to determine version." }
-          python -c "from pathlib import Path; import re; p = Path('version.py'); s = p.read_text('utf-8'); p.write_text(re.sub(r'APP_VERSION\s*=\s*\"[^\"]+\"', 'APP_VERSION = \"$ver\"', s), 'utf-8')"
+          $content = Get-Content -Path "version.py" -Raw -Encoding UTF8
+          $updated = [regex]::Replace($content, 'APP_VERSION\s*=\s*"[^"]+"', "APP_VERSION = `"$ver`"")
+          [System.IO.File]::WriteAllText((Resolve-Path "version.py"), $updated, [System.Text.UTF8Encoding]::new($false))
           "version=$ver" >> $env:GITHUB_OUTPUT
           "tag=v$ver" >> $env:GITHUB_OUTPUT
           Write-Host "Release version: $ver"
@@ -54,6 +56,7 @@ jobs:
       - name: Run unit tests
         env:
           QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
         run: python -m unittest discover -s tests -v
 
       - name: Build EXE with PyInstaller
@@ -118,4 +121,9 @@ jobs:
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
           $files = (Get-ChildItem -Path "dist\release" -File).FullName
-          gh release create $tag $files --title "ImageTranslator $tag" --generate-notes
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $files --clobber
+          } else {
+            gh release create $tag $files --title "ImageTranslator $tag" --generate-notes
+          }
