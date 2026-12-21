@@ -208,11 +208,59 @@ class TestGUI(unittest.TestCase):
         page.result = old_res
         other.result = Image.new("RGB", (100, 80), "white")
         self.win._on_font_edited()
-        self.assertIsNone(other.result)        # inactive page cleared lazily
-        self.assertIsNot(page.result, old_res) # active page re-rendered
+        self.assertIsNone(other.result)  # inactive page cleared lazily
+        for _ in range(4):
+            self.qtapp.processEvents()
+            if self.win.render_worker is not None and self.win.render_worker.isRunning():
+                self.win.render_worker.wait(5000)
+                self.qtapp.processEvents()
+            if page.result is not None:
+                break
+        self.assertIsNotNone(page.result)
+        self.assertIsNot(page.result, old_res)  # active page re-rendered asynchronously
         self.win.act_edit.setChecked(True)
         with mock.patch.object(self.win, "_ensure_result", side_effect=AssertionError("should skip render in edit mode")):
-            self.win.rerender_current()
+            with mock.patch.object(gui, "render", side_effect=AssertionError("should skip render in edit mode")):
+                self.win.rerender_current()
+                if self.win.render_worker is not None and self.win.render_worker.isRunning():
+                    self.win.render_worker.wait(5000)
+                self.qtapp.processEvents()
+
+    def test_async_thumbnails_and_mask_b64_cache_and_export_worker(self):
+        import models
+
+        p = self._make_img("async.png", (64, 48))
+        self.win.add_paths([str(p)])
+        pg = self.win.pages[0]
+        # Page.__init__ reads only header; thumbnail is produced in background
+        if self.win.thumb_worker is not None and self.win.thumb_worker.isRunning():
+            self.win.thumb_worker.wait(5000)
+        self.qtapp.processEvents()
+        self.assertIsNotNone(pg.thumb)
+
+        # mask base64 cache avoids re-encoding unchanged mask
+        pg.text_mask = np.zeros((48, 64), np.uint8)
+        with mock.patch.object(models, "encode_mask", wraps=models.encode_mask) as spy_enc:
+            first = pg.encoded_mask()
+            second = pg.encoded_mask()
+            self.assertEqual(first, second)
+            self.assertEqual(spy_enc.call_count, 1)
+            pg.text_mask = np.ones((48, 64), np.uint8)
+            pg.encoded_mask()
+            self.assertEqual(spy_enc.call_count, 2)
+
+        # export_results runs asynchronously via ExportWorker
+        pg.regions = [core.Region(5, 5, 30, 25, "hi", "안녕", "bubble")]
+        pg.status = gui.Page.DONE
+        out_dir = self.td / "exp_out"
+        out_dir.mkdir()
+        with mock.patch("gui.QFileDialog.getExistingDirectory", return_value=str(out_dir)):
+            self.win.export_results()
+        self.assertIsNotNone(self.win.export_worker)
+        self.assertTrue(self.win.export_worker.wait(5000))
+        self.qtapp.processEvents()
+        self.assertTrue((out_dir / "async.png").is_file())
+        self.assertTrue((out_dir / "async.json").is_file())
 
     def test_update_menu_and_title_version(self):
         import updater

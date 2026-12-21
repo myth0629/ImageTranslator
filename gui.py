@@ -13,6 +13,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from collections import OrderedDict
 from pathlib import Path
@@ -84,10 +85,19 @@ KINDS = {"bubble": "말풍선", "narration": "나레이션", "sfx": "효과음",
 KIND_BY_LABEL = {v: k for k, v in KINDS.items()}
 
 
+def pil_to_qimage(img: Image.Image) -> QImage:
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    buf = img.tobytes("raw", "RGB")
+    return QImage(buf, img.width, img.height, img.width * 3, QImage.Format.Format_RGB888).copy()
+
+
 def pil_to_qpixmap(img: Image.Image) -> QPixmap:
-    img = img.convert("RGB")
-    qimg = QImage(img.tobytes(), img.width, img.height, img.width * 3, QImage.Format.Format_RGB888)
-    return QPixmap.fromImage(qimg.copy())
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    buf = img.tobytes("raw", "RGB")
+    qimg = QImage(buf, img.width, img.height, img.width * 3, QImage.Format.Format_RGB888)
+    return QPixmap.fromImage(qimg)
 
 
 _DPAPI_PREFIX = "dpapi:"
@@ -183,19 +193,34 @@ class Page:
         self.name = Path(path).name
         with Image.open(path) as im:
             self.size = im.size
-            thumb = im.convert("RGB")
-            thumb.thumbnail((112, 152))
-            self.thumb = thumb
+        self.thumb: Image.Image | None = None
         self._image: Image.Image | None = None
         self._pinned = False
         self.regions: list[Region] = []
         self.result: Image.Image | None = None  # None 이면 필요할 때 다시 그림
         self.status = Page.WAIT
         self.error = ""
-        self.text_mask = None  # 로컬 감지 모델의 글자 픽셀 마스크
+        self._text_mask = None  # 로컬 감지 모델의 글자 픽셀 마스크
+        self._mask_b64: str | None = None  # 저장 속도 개선용 base64 캐시
         self.cache: dict = {}  # 지우기 결과 캐시 (번역문만 바뀌면 재사용)
         self.undo_stack: list[list[dict]] = []
         self.redo_stack: list[list[dict]] = []
+
+    @property
+    def text_mask(self):
+        return self._text_mask
+
+    @text_mask.setter
+    def text_mask(self, val):
+        self._text_mask = val
+        self._mask_b64 = None
+
+    def encoded_mask(self) -> str | None:
+        if self._text_mask is None:
+            return None
+        if self._mask_b64 is None:
+            self._mask_b64 = models.encode_mask(self._text_mask)
+        return self._mask_b64
 
     def release_memory(self) -> None:
         self._image = None
@@ -393,12 +418,22 @@ class ImageView(QGraphicsView):
         self._has_image = False
 
     # --- 이미지 ---
-    def set_image(self, img: Image.Image | None, keep_view: bool = False):
-        if img is None:
+    def set_qimage(self, qimg: QImage | None, keep_view: bool = False):
+        if qimg is None or qimg.isNull():
             self.pix_item.setPixmap(QPixmap())
             self.hl.hide()
             self.clear_boxes()
             self._has_image = False
+            return
+        self.pix_item.setPixmap(QPixmap.fromImage(qimg))
+        self.scene().setSceneRect(0, 0, qimg.width(), qimg.height())
+        if not keep_view or not self._has_image:
+            self.fit_width()
+        self._has_image = True
+
+    def set_image(self, img: Image.Image | None, keep_view: bool = False):
+        if img is None:
+            self.set_qimage(None, keep_view=keep_view)
             return
         self.pix_item.setPixmap(pil_to_qpixmap(img))
         self.scene().setSceneRect(0, 0, img.width, img.height)
@@ -735,6 +770,158 @@ class UpdateDownloadWorker(QThread):
             self.failed.emit(str(e))
 
 
+class ThumbWorker(QThread):
+    """목록 썸네일을 백그라운드에서 생성해 메인 스레드 멈춤을 방지한다."""
+
+    thumb_ready = Signal(object, object)  # Page, QImage
+
+    def __init__(self, queue: list[Page], lock: threading.Lock):
+        super().__init__()
+        self._queue = queue
+        self._lock = lock
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def run(self):
+        while not self._stop_event.is_set():
+            with self._lock:
+                if not self._queue:
+                    break
+                page = self._queue.pop(0)
+            if page.thumb is not None:
+                continue
+            try:
+                with Image.open(page.path) as im:
+                    thumb = im.convert("RGB")
+                thumb.thumbnail((112, 152))
+                page.thumb = thumb
+                if not self._stop_event.is_set():
+                    self.thumb_ready.emit(page, pil_to_qimage(thumb))
+            except Exception:
+                continue
+
+
+class RenderWorker(QThread):
+    """원본 이미지 로딩 및 식자(LaMa 포함) 렌더링을 백그라운드에서 수행한다."""
+
+    done = Signal(int, object, str, object, object, object, object, bool)
+    failed = Signal(int, object, str)
+
+    def __init__(
+        self,
+        gen: int,
+        page: Page,
+        do_render: bool,
+        keep_view: bool,
+        font_path: str | None,
+        use_lama: bool,
+        font_map: dict[str, str] | None,
+    ):
+        super().__init__()
+        self.gen = gen
+        self.page = page
+        self.do_render = do_render
+        self.keep_view = keep_view
+        self.font_path = font_path
+        self.use_lama = use_lama
+        self.font_map = font_map
+        # 메인 스레드에서 편집 중일 수 있으므로 Region/cache 스냅샷을 떠서 작업한다.
+        self.snap_regions = [Region.from_dict(r.to_dict()) for r in page.regions]
+        self.snap_mask = page.text_mask
+        cache_copy = dict(page.cache)
+        if "lobes" in cache_copy and isinstance(cache_copy["lobes"], dict):
+            cache_copy["lobes"] = dict(cache_copy["lobes"])
+        self.snap_cache = cache_copy
+
+    def run(self):
+        try:
+            src = self.page.image
+            if self.do_render and self.snap_regions:
+                out = render(
+                    src,
+                    self.snap_regions,
+                    self.font_path,
+                    self.snap_mask,
+                    self.use_lama,
+                    self.snap_cache,
+                    font_map=self.font_map,
+                )
+                meta = [(r.glyph_size, r.warn, r.text_color) for r in self.snap_regions]
+                qimg = pil_to_qimage(out)
+                self.done.emit(self.gen, self.page, "render", out, qimg, meta, self.snap_cache, self.keep_view)
+            else:
+                qimg = pil_to_qimage(src)
+                self.done.emit(self.gen, self.page, "load", src, qimg, None, None, self.keep_view)
+        except Exception as e:
+            traceback.print_exc()
+            self.failed.emit(self.gen, self.page, str(e))
+
+
+class ExportWorker(QThread):
+    """내보내기(미렌더링 페이지 식자/LaMa + PNG/JSON 저장)를 백그라운드에서 수행한다."""
+
+    progress = Signal(int, int)
+    done = Signal(int, str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        pages: list[Page],
+        out_dir: Path,
+        font_path: str | None,
+        use_lama: bool,
+        font_map: dict[str, str] | None,
+        active_page: Page | None,
+    ):
+        super().__init__()
+        self.pages = pages
+        self.out_dir = out_dir
+        self.font_path = font_path
+        self.use_lama = use_lama
+        self.font_map = font_map
+        self.active_page = active_page
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def run(self):
+        try:
+            used_stems: set[str] = set()
+            total = len(self.pages)
+            saved = 0
+            for i, p in enumerate(self.pages, 1):
+                if self._stop_event.is_set():
+                    break
+                self.progress.emit(i, total)
+                img = p.result
+                if img is None and p.has_output:
+                    img = render(
+                        p.image,
+                        p.regions,
+                        self.font_path,
+                        p.text_mask,
+                        self.use_lama,
+                        p.cache,
+                        font_map=self.font_map,
+                    )
+                    p.result = img
+                if img is None:
+                    continue
+                stem = unique_stem(p.name, used_stems)
+                img.save(self.out_dir / f"{stem}.png")
+                save_regions(self.out_dir / f"{stem}.json", p.name, p.size, p.regions)
+                saved += 1
+                if total > Page.MAX_CACHED_PAGES and p is not self.active_page:
+                    p.release_memory()
+            self.done.emit(saved, str(self.out_dir))
+        except Exception as e:
+            traceback.print_exc()
+            self.failed.emit(str(e))
+
+
 # ---------------------------------------------------------------------------
 # 메인 창
 # ---------------------------------------------------------------------------
@@ -753,6 +940,13 @@ class MainWindow(QMainWindow):
         self.dl_worker: DownloadWorker | None = None
         self.upd_check_worker: UpdateCheckWorker | None = None
         self.upd_dl_worker: UpdateDownloadWorker | None = None
+        self.render_worker: RenderWorker | None = None
+        self.export_worker: ExportWorker | None = None
+        self.thumb_worker: ThumbWorker | None = None
+        self._render_gen = 0
+        self._render_pending: tuple[Page, bool, bool] | None = None
+        self._thumb_queue: list[Page] = []
+        self._thumb_lock = threading.Lock()
         self.project_path: str | None = None
         self.dirty = False
         self._filling_table = False
@@ -1234,7 +1428,7 @@ class MainWindow(QMainWindow):
                     "status": p.status if p.status in (Page.DONE, Page.FAILED) else Page.WAIT,
                     "error": p.error,
                     "regions": [r.to_dict() for r in p.regions],
-                    "text_mask": models.encode_mask(p.text_mask),
+                    "text_mask": p.encoded_mask(),
                 }
                 for p in self.pages
             ],
@@ -1334,6 +1528,7 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self._update_title()
         if self.pages:
+            self._enqueue_thumbs(self.pages)
             self.page_list.setCurrentRow(0)
         self._update_buttons()
         if missing:
@@ -1344,13 +1539,27 @@ class MainWindow(QMainWindow):
             e.ignore()
             return
         self._upd_timer.stop()
-        for w in (self.worker, self.dl_worker, self.upd_dl_worker):
+        self.rerender_timer.stop()
+        self._render_pending = None
+        for w in (self.worker, self.dl_worker, self.upd_dl_worker, self.export_worker, self.thumb_worker):
             if w and w.isRunning():
                 w.stop()
+        deadline = time.monotonic() + 5.0
         still_running = False
-        for w in (self.worker, self.box_worker, self.dl_worker, self.upd_check_worker, self.upd_dl_worker):
-            if w and w.isRunning() and not w.wait(5000):
-                still_running = True
+        for w in (
+            self.worker,
+            self.box_worker,
+            self.dl_worker,
+            self.upd_check_worker,
+            self.upd_dl_worker,
+            self.export_worker,
+            self.render_worker,
+            self.thumb_worker,
+        ):
+            if w and w.isRunning():
+                rem_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                if not w.wait(rem_ms):
+                    still_running = True
         if still_running:
             QMessageBox.information(self, "종료 대기", "백그라운드 작업이 마무리되는 중입니다. 잠시 후 다시 닫아 주세요.")
             e.ignore()
@@ -1360,12 +1569,46 @@ class MainWindow(QMainWindow):
 
     # ===== 페이지 관리 =======================================================
     def _busy(self) -> bool:
-        return any(w is not None and w.isRunning() for w in (self.worker, self.box_worker, self.dl_worker, self.upd_dl_worker))
+        return any(
+            w is not None and w.isRunning()
+            for w in (self.worker, self.box_worker, self.dl_worker, self.upd_dl_worker, self.export_worker)
+        )
+
+    def _enqueue_thumbs(self, pages: list[Page]):
+        todo = [p for p in pages if p.thumb is None]
+        if not todo:
+            return
+        with self._thumb_lock:
+            self._thumb_queue.extend(todo)
+        if self.thumb_worker is None or not self.thumb_worker.isRunning():
+            self.thumb_worker = ThumbWorker(self._thumb_queue, self._thumb_lock)
+            self.thumb_worker.thumb_ready.connect(self._on_thumb_ready)
+            self.thumb_worker.finished.connect(self._on_thumb_finished)
+            self.thumb_worker.start()
+
+    def _on_thumb_ready(self, page: Page, qimg: QImage):
+        try:
+            idx = self.pages.index(page)
+        except ValueError:
+            return
+        item = self.page_list.item(idx)
+        if item is not None and not qimg.isNull():
+            item.setIcon(QIcon(QPixmap.fromImage(qimg)))
+
+    def _on_thumb_finished(self):
+        with self._thumb_lock:
+            more = bool(self._thumb_queue)
+        if more and (self.thumb_worker is None or not self.thumb_worker.isRunning()):
+            self.thumb_worker = ThumbWorker(self._thumb_queue, self._thumb_lock)
+            self.thumb_worker.thumb_ready.connect(self._on_thumb_ready)
+            self.thumb_worker.finished.connect(self._on_thumb_finished)
+            self.thumb_worker.start()
 
     def _append_page(self, page: Page):
         self.pages.append(page)
         item = QListWidgetItem()
-        item.setIcon(QIcon(pil_to_qpixmap(page.thumb)))
+        if page.thumb is not None:
+            item.setIcon(QIcon(pil_to_qpixmap(page.thumb)))
         self.page_list.addItem(item)
         self._update_list_item(len(self.pages) - 1)
 
@@ -1384,21 +1627,23 @@ class MainWindow(QMainWindow):
             elif pp.suffix.lower() in IMG_EXT:
                 files.append(str(pp))
         existing = {str(Path(pg.path).resolve()) for pg in self.pages}
-        added = 0
+        added_pages: list[Page] = []
         for f in sorted(files, key=natural_key):
             rf = str(Path(f).resolve())
             if rf in existing:
                 continue
             try:
-                self._append_page(Page(rf))
+                pg = Page(rf)
+                self._append_page(pg)
             except Exception as e:
                 self.statusBar().showMessage(f"열 수 없음: {Path(f).name} ({e})")
                 continue
             existing.add(rf)
-            added += 1
-        if added:
+            added_pages.append(pg)
+        if added_pages:
             self.mark_dirty()
-            self.statusBar().showMessage(f"{added}장 추가 (총 {len(self.pages)}장)")
+            self.statusBar().showMessage(f"{len(added_pages)}장 추가 (총 {len(self.pages)}장)")
+            self._enqueue_thumbs(added_pages)
             if self.current < 0:
                 self.page_list.setCurrentRow(0)
         self._update_buttons()
@@ -1418,6 +1663,10 @@ class MainWindow(QMainWindow):
             self.add_paths([d])
 
     def _reset_pages(self):
+        self._render_gen += 1
+        self._render_pending = None
+        with self._thumb_lock:
+            self._thumb_queue.clear()
         Page.clear_image_cache()
         self.pages.clear()
         self.page_list.clear()
@@ -1560,21 +1809,108 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"그리기 실패: {e}")
         return page.result
 
+    def _request_view_load(self, page: Page, do_render: bool, keep_view: bool):
+        if do_render:
+            self.rerender_timer.stop()
+        self._render_gen += 1
+        gen = self._render_gen
+        if self.render_worker is not None and self.render_worker.isRunning():
+            self._render_pending = (page, do_render, keep_view)
+            return
+        self._render_pending = None
+        if do_render:
+            self.statusBar().showMessage(f"그리는 중: {page.name}…")
+        self.render_worker = RenderWorker(
+            gen,
+            page,
+            do_render=do_render,
+            keep_view=keep_view,
+            font_path=self.ed_font.text() or None,
+            use_lama=self.chk_lama.isChecked(),
+            font_map=self._font_map() or None,
+        )
+        self.render_worker.done.connect(self._on_render_done)
+        self.render_worker.failed.connect(self._on_render_failed)
+        self.render_worker.finished.connect(self._on_render_finished)
+        self.render_worker.start()
+
+    def _on_render_done(self, gen: int, page: Page, mode: str, pil_img, qimg: QImage, meta, new_cache, keep_view: bool):
+        if gen != self._render_gen or page not in self.pages:
+            return
+        if mode == "render":
+            if meta is not None and len(meta) == len(page.regions):
+                for r, (g, w, col) in zip(page.regions, meta):
+                    r.glyph_size = g
+                    r.warn = w
+                    r.text_color = list(col) if col is not None else None
+            if new_cache is not None:
+                page.cache = new_cache
+            page.result = pil_img
+            self.statusBar().showMessage(f"그리기 완료: {page.name}", 2500)
+        if page is not self.page():
+            return
+        if self.act_edit.isChecked():
+            if mode == "load":
+                self.view.set_qimage(qimg, keep_view=keep_view)
+                self.view.show_boxes(page.regions, self._selected_row())
+            return
+        if self.btn_orig.isChecked() and mode == "render":
+            return
+        self._refresh_warn_marks()
+        self.view.set_qimage(qimg, keep_view=keep_view)
+        self.on_row_selected()
+
+    def _on_render_failed(self, gen: int, page: Page, msg: str):
+        if gen == self._render_gen:
+            self.statusBar().showMessage(f"그리기 실패: {msg}")
+
+    def _on_render_finished(self):
+        pending = self._render_pending
+        self._render_pending = None
+        if pending is not None:
+            pg, do_render, keep_view = pending
+            if pg in self.pages and pg is self.page():
+                self._request_view_load(pg, do_render=do_render, keep_view=keep_view)
+
     def refresh_view(self, keep_view: bool = False):
         page = self.page()
         if not page:
+            self._render_gen += 1
+            self._render_pending = None
             self.view.set_image(None)
             return
         if self.act_edit.isChecked():
             # 편집 중에는 원문 위치가 보이도록 원본 위에 박스 표시
-            self.view.set_image(page.image, keep_view=keep_view)
-            self.view.show_boxes(page.regions, self._selected_row())
+            if page._image is not None:
+                self.view.set_image(page._image, keep_view=keep_view)
+                self.view.show_boxes(page.regions, self._selected_row())
+            else:
+                self.view.clear_boxes()
+                if page.thumb is not None:
+                    self.view.set_image(page.thumb, keep_view=False)
+                self._request_view_load(page, do_render=False, keep_view=keep_view)
             return
         self.view.clear_boxes()
-        res = self._ensure_result(page) if self.btn_res.isChecked() else None
-        self._refresh_warn_marks()
-        self.view.set_image(res if res is not None else page.image, keep_view=keep_view)
-        self.on_row_selected()
+        if self.btn_res.isChecked() and page.has_output:
+            if page.result is not None:
+                self._refresh_warn_marks()
+                self.view.set_image(page.result, keep_view=keep_view)
+                self.on_row_selected()
+            else:
+                if page._image is not None:
+                    self.view.set_image(page._image, keep_view=keep_view)
+                elif page.thumb is not None:
+                    self.view.set_image(page.thumb, keep_view=False)
+                self._request_view_load(page, do_render=True, keep_view=keep_view)
+            return
+        if page._image is not None:
+            self._refresh_warn_marks()
+            self.view.set_image(page._image, keep_view=keep_view)
+            self.on_row_selected()
+        else:
+            if page.thumb is not None:
+                self.view.set_image(page.thumb, keep_view=False)
+            self._request_view_load(page, do_render=False, keep_view=keep_view)
 
     def toggle_view(self):
         (self.btn_orig if self.btn_res.isChecked() else self.btn_res).setChecked(True)
@@ -1750,13 +2086,8 @@ class MainWindow(QMainWindow):
             self.refresh_view(keep_view=True)
             return
         page.result = None
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            self._ensure_result(page)
-        finally:
-            QApplication.restoreOverrideCursor()
         self.btn_res.setChecked(True)
-        self.refresh_view(keep_view=True)
+        self._request_view_load(page, do_render=True, keep_view=True)
 
     # ===== 박스 편집 =========================================================
     def _clamp_rect(self, page: Page, rect: QRectF) -> tuple[int, int, int, int]:
@@ -2062,6 +2393,8 @@ class MainWindow(QMainWindow):
 
     # ===== 내보내기 ==========================================================
     def export_results(self):
+        if self._busy():
+            return
         done = [p for p in self.pages if p.has_output]
         if not done:
             QMessageBox.information(self, "내보내기", "아직 번역된 페이지가 없습니다.")
@@ -2071,23 +2404,25 @@ class MainWindow(QMainWindow):
             return
         self.settings.setValue("out_dir", d)
         out = Path(d)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            used_stems: set[str] = set()
-            for i, p in enumerate(done, 1):
-                self.statusBar().showMessage(f"내보내는 중 {i}/{len(done)}…")
-                QApplication.processEvents()
-                img = self._ensure_result(p)
-                if img is None:
-                    continue
-                stem = unique_stem(p.name, used_stems)
-                img.save(out / f"{stem}.png")
-                save_regions(out / f"{stem}.json", p.name, p.size, p.regions)
-                if len(done) > Page.MAX_CACHED_PAGES and p is not self.page():
-                    p.release_memory()
-        finally:
-            QApplication.restoreOverrideCursor()
-        self.statusBar().showMessage(f"{len(done)}장 내보냄 → {out}")
+        self.export_worker = ExportWorker(
+            done,
+            out,
+            self.ed_font.text() or None,
+            self.chk_lama.isChecked(),
+            self._font_map() or None,
+            self.page(),
+        )
+        self.progress.setRange(0, len(done))
+        self.progress.setValue(0)
+        self.progress.setFormat("내보내기 %v / %m")
+        self.progress.show()
+        self.export_worker.progress.connect(lambda i, total: (self.progress.setRange(0, total), self.progress.setValue(i)))
+        self.export_worker.done.connect(lambda n, out_dir: self.statusBar().showMessage(f"{n}장 내보냄 → {out_dir}", 6000))
+        self.export_worker.failed.connect(lambda m: QMessageBox.warning(self, "내보내기 실패", m))
+        self.export_worker.finished.connect(lambda: (self.progress.hide(), self._update_buttons()))
+        self.statusBar().showMessage(f"{len(done)}장 내보내는 중…")
+        self.export_worker.start()
+        self._update_buttons()
 
     def _on_font_edited(self):
         for p in self.pages:

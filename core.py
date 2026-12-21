@@ -1149,10 +1149,29 @@ def _fit(
                 hi = size - 1
         if best:
             break
-    if best is None:  # 최소 크기로도 안 들어가면 그냥 최소 크기로 그림
-        f = _font(font_path, min_size)
-        sw = stroke_fn(min_size) if stroke_fn else 0
-        best = (min_size, _wrap(text, f, max(1.0, box_w - 2 * sw), True))
+    if best is None and min_size > 6:
+        lo, hi = 6, min_size - 1
+        while lo <= hi:
+            size = (lo + hi) // 2
+            f = _font(font_path, size)
+            sw = stroke_fn(size) if stroke_fn else 0
+            eff_w = max(1.0, box_w - 2 * sw)
+            lh = max(int(size * 1.18), size + 2 * sw)
+            lines = _wrap(text, f, eff_w, True)
+            ok = False
+            if lines is not None:
+                total_h = lh * len(lines)
+                ok = total_h <= box_h and max(f.getlength(l) for l in lines) + 2 * sw <= box_w * 1.04
+            if ok:
+                best = (size, lines)
+                lo = size + 1
+            else:
+                hi = size - 1
+    if best is None:  # 최소 크기로도 안 들어가면 비상 축소 크기로 그림
+        fallback = min(min_size, 6)
+        f = _font(font_path, fallback)
+        sw = stroke_fn(fallback) if stroke_fn else 0
+        best = (fallback, _wrap(text, f, max(1.0, box_w - 2 * sw), True))
     return best
 
 
@@ -1174,7 +1193,7 @@ def _fit_with_scale(
     return size, lines, 1.0
 
 
-def _bubble_area(clean_gray: np.ndarray, r: Region) -> tuple[int, int, int, int]:
+def _bubble_area(clean_gray: np.ndarray, r: Region, others: Optional[list] = None) -> tuple[int, int, int, int]:
     """지워진 말풍선의 내부를 플러드필로 찾아 글을 넣을 사각형을 넓힌다.
 
     일본어 세로쓰기 박스는 가늘고 길어서 한국어 가로쓰기에 비좁기 때문.
@@ -1186,25 +1205,66 @@ def _bubble_area(clean_gray: np.ndarray, r: Region) -> tuple[int, int, int, int]
     if r.kind not in ("bubble", "narration") or seed_val < 150:
         return r.x1, r.y1, r.x2, r.y2
 
-    ff_mask = np.zeros((H + 2, W + 2), np.uint8)
-    flags = 8 | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (255 << 8)
-    cv2.floodFill(clean_gray.copy(), ff_mask, (cx, cy), 0, loDiff=25, upDiff=25, flags=flags)
-    filled = ff_mask[1:-1, 1:-1]
-    ys, xs = np.nonzero(filled)
-    if len(xs) == 0:
+    m = int(max(r.w, r.h)) + 20
+    wx1, wy1, wx2, wy2 = max(0, r.x1 - m), max(0, r.y1 - m), min(W, r.x2 + m), min(H, r.y2 + m)
+    win = clean_gray[wy1:wy2, wx1:wx2]
+    scx, scy = cx - wx1, cy - wy1
+    if not (0 <= scx < win.shape[1] and 0 <= scy < win.shape[0]):
         return r.x1, r.y1, r.x2, r.y2
 
-    bx1, bx2, by1, by2 = xs.min(), xs.max(), ys.min(), ys.max()
-    area = (bx2 - bx1) * (by2 - by1)
-    # 말풍선이 열려 있어 배경까지 새어 나간 경우 → 원래 박스 사용
-    if area > 8 * max(1, r.w * r.h) or bx1 <= 0 or by1 <= 0 or bx2 >= W - 1 or by2 >= H - 1:
+    h, w = win.shape
+    ff_mask = np.zeros((h + 2, w + 2), np.uint8)
+    flags = 4 | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (255 << 8)
+    cv2.floodFill(win.copy(), ff_mask, (scx, scy), 0, loDiff=15, upDiff=15, flags=flags)
+    filled = ff_mask[1:-1, 1:-1] > 0
+    if not filled.any() or filled[0].any() or filled[-1].any() or filled[:, 0].any() or filled[:, -1].any():
+        return r.x1, r.y1, r.x2, r.y2
+
+    ys, xs = np.nonzero(filled)
+    bx1, bx2 = int(xs.min()) + wx1, int(xs.max()) + wx1
+    by1, by2 = int(ys.min()) + wy1, int(ys.max()) + wy1
+    # 말풍선이 열려 있어 이미지 끝까지 새어 나간 경우 → 원래 박스 사용
+    if bx1 <= 0 or by1 <= 0 or bx2 >= W - 1 or by2 >= H - 1:
+        return r.x1, r.y1, r.x2, r.y2
+
+    bw_, bh_ = bx2 - bx1 + 1, by2 - by1 + 1
+    area = bw_ * bh_
+    fill_px = int(len(xs))
+    box_px = max(1, r.w * r.h)
+    if fill_px / max(1, area) < 0.50 or area > max(4.5 * box_px, 1.15 * max(r.w, r.h) ** 2):
         return r.x1, r.y1, r.x2, r.y2
 
     # 타원 말풍선의 내접 사각형 ≈ 각 변에서 약 15% 안쪽
     shrink = 0.15 if r.kind == "bubble" else 0.06
     sx, sy = int((bx2 - bx1) * shrink), int((by2 - by1) * shrink)
     ax1, ay1, ax2, ay2 = bx1 + sx, by1 + sy, bx2 - sx, by2 - sy
-    return min(ax1, r.x1), min(ay1, r.y1), max(ax2, r.x2), max(ay2, r.y2)
+    if ax2 <= ax1 or ay2 <= ay1:
+        return r.x1, r.y1, r.x2, r.y2
+
+    if filled[ay1 - wy1 : ay2 - wy1, ax1 - wx1 : ax2 - wx1].mean() < 0.85:
+        return r.x1, r.y1, r.x2, r.y2
+
+    cx_pad = min(r.w * 0.25, max(8.0, (r.h - r.w) * 0.15))
+    cy_pad = min(r.h * 0.25, max(8.0, (r.w - r.h) * 0.15))
+    acx, acy = (ax1 + ax2) / 2.0, (ay1 + ay2) / 2.0
+    if not (r.x1 - cx_pad <= acx <= r.x2 + cx_pad and r.y1 - cy_pad <= acy <= r.y2 + cy_pad):
+        return r.x1, r.y1, r.x2, r.y2
+
+    max_ex = max(int(r.w * 0.6), int(r.h * 0.75))
+    max_ey = max(int(r.h * 0.6), int(r.w * 0.6))
+    if r.x1 - ax1 > max_ex or ax2 - r.x2 > max_ex or r.y1 - ay1 > max_ey or ay2 - r.y2 > max_ey:
+        return r.x1, r.y1, r.x2, r.y2
+
+    ux1, uy1, ux2, uy2 = min(ax1, r.x1), min(ay1, r.y1), max(ax2, r.x2), max(ay2, r.y2)
+    u_slice = filled[max(0, uy1 - wy1) : min(h, uy2 - wy1), max(0, ux1 - wx1) : min(w, ux2 - wx1)]
+    if u_slice.size == 0 or u_slice.mean() < 0.80:
+        return r.x1, r.y1, r.x2, r.y2
+
+    if others:
+        for ox1, oy1, ox2, oy2 in others:
+            if min(ux2, ox2) > max(ux1, ox1) and min(uy2, oy2) > max(uy1, oy1):
+                return r.x1, r.y1, r.x2, r.y2
+    return ux1, uy1, ux2, uy2
 
 
 # ---- 말풍선 모양에 맞춘 식자 -------------------------------------------------
@@ -1221,7 +1281,7 @@ def _bubble_lobe(clean_gray: np.ndarray, r: Region, others: Optional[list] = Non
     if r.kind not in ("bubble", "narration"):
         return None
     H, W = clean_gray.shape
-    m = int(max(r.w, r.h) * 1.5) + 20
+    m = int(max(r.w, r.h) * 1.2) + 20
     wx1, wy1, wx2, wy2 = max(0, r.x1 - m), max(0, r.y1 - m), min(W, r.x2 + m), min(H, r.y2 + m)
     win = clean_gray[wy1:wy2, wx1:wx2]
     bx1, by1, bx2, by2 = r.x1 - wx1, r.y1 - wy1, r.x2 - wx1, r.y2 - wy1
@@ -1240,7 +1300,7 @@ def _bubble_lobe(clean_gray: np.ndarray, r: Region, others: Optional[list] = Non
 
     h, w = win.shape
     ff = np.zeros((h + 2, w + 2), np.uint8)
-    flags = 8 | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (255 << 8)
+    flags = 4 | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (255 << 8)
     cv2.floodFill(win.copy(), ff, seed, 0, loDiff=15, upDiff=15, flags=flags)
     mask = (ff[1:-1, 1:-1] > 0).astype(np.uint8)
     # 안쪽에 남은 작은 점(덜 지워진 글자 조각 등)만 메우기. 테두리 선은 건드리지 않음
@@ -1283,12 +1343,29 @@ def _bubble_lobe(clean_gray: np.ndarray, r: Region, others: Optional[list] = Non
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rad + 1, 2 * rad + 1))
     lobe = cv2.dilate((lab == k).astype(np.uint8), kernel) & mask
 
-    # 창 가장자리까지 퍼졌다 = 말풍선이 아니라 넓은 배경 → 원래 박스 주변으로 제한
+    # 창 가장자리까지 퍼졌다 = 말풍선이 아니라 열린 배경 → 안전하게 포기
     if lobe[0].any() or lobe[-1].any() or lobe[:, 0].any() or lobe[:, -1].any():
-        ex, ey = int(r.w * 0.3), int(r.h * 0.3)
-        lim = np.zeros_like(lobe)
-        lim[max(0, by1 - ey) : by2 + ey, max(0, bx1 - ex) : bx2 + ex] = 1
-        lobe &= lim
+        return None
+    ly, lx = np.nonzero(lobe)
+    if len(lx) == 0:
+        return None
+    lx1, lx2, ly1, ly2 = int(lx.min()), int(lx.max()), int(ly.min()), int(ly.max())
+    lw, lh_ = lx2 - lx1 + 1, ly2 - ly1 + 1
+    lobe_px = int(len(lx))
+    box_px = max(1, r.w * r.h)
+    if lobe_px / max(1, lw * lh_) < 0.48:
+        return None
+    if lobe_px > max(5.0 * box_px, 1.2 * max(r.w, r.h) ** 2):
+        return None
+    cx_pad = min(r.w * 0.25, max(8.0, (r.h - r.w) * 0.15))
+    cy_pad = min(r.h * 0.25, max(8.0, (r.w - r.h) * 0.15))
+    lcx, lcy = float(lx.mean()), float(ly.mean())
+    if not (bx1 - cx_pad <= lcx <= bx2 + cx_pad and by1 - cy_pad <= lcy <= by2 + cy_pad):
+        return None
+    max_ex = max(int(r.w * 0.6), int(r.h * 0.75))
+    max_ey = max(int(r.h * 0.6), int(r.w * 0.6))
+    if bx1 - lx1 > max_ex or lx2 - bx2 > max_ex or by1 - ly1 > max_ey or ly2 - by2 > max_ey:
+        return None
     if lobe[by1:by2, bx1:bx2].mean() < 0.5:  # 글 박스와 안 맞으면 포기
         return None
     return lobe, wx1, wy1, dmax
@@ -1601,11 +1678,11 @@ def typeset(
             base_cap = r.glyph_size * mult if r.glyph_size else W / 22
         cap = int(min(base_cap, W / 14))
 
+        others = [(o.x1, o.y1, o.x2, o.y2) for o in regions if o is not r]
         # 1순위: 말풍선 실제 모양에 맞춰 줄마다 폭을 다르게 배치 (lobe 캐시 활용)
         if lobe_cache is not None and idx in lobe_cache:
             cached_lobe = lobe_cache[idx]
         else:
-            others = [(o.x1, o.y1, o.x2, o.y2) for o in regions if o is not r]
             lobe = _bubble_lobe(clean_gray, r, others)
             if lobe is not None:
                 lmask, ox, oy, dmax = lobe
@@ -1635,7 +1712,7 @@ def typeset(
                 continue
 
         # 2순위(그림 위 글자·모양 인식 실패): 사각형 안에 배치
-        x1, y1, x2, y2 = _bubble_area(clean_gray, r)
+        x1, y1, x2, y2 = _bubble_area(clean_gray, r, others)
         if r.kind == "sfx":  # 효과음은 원문보다 살짝 넓게 써도 자연스러움
             ex, ey = int(r.w * 0.15), int(r.h * 0.15)
             x1, y1 = max(0, x1 - ex), max(0, y1 - ey)

@@ -190,7 +190,7 @@ def _session_unlocked(key: str, force_cpu: bool = False):
         import onnxruntime as ort
 
         so = ort.SessionOptions()
-        so.intra_op_num_threads = max(1, (os.cpu_count() or 2))
+        so.intra_op_num_threads = max(1, (os.cpu_count() or 2) - 1)
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         if force_cpu or _device_mode == "cpu":
             providers = ["CPUExecutionProvider"]
@@ -207,7 +207,7 @@ def _session_unlocked(key: str, force_cpu: bool = False):
                 raise
             print(f"{MODELS[key]['label']} GPU 초기화 실패, CPU로 대체: {e}")
             so_cpu = ort.SessionOptions()
-            so_cpu.intra_op_num_threads = max(1, (os.cpu_count() or 2))
+            so_cpu.intra_op_num_threads = max(1, (os.cpu_count() or 2) - 1)
             so_cpu.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             _sessions[key] = ort.InferenceSession(str(model_path(key)), so_cpu, providers=["CPUExecutionProvider"])
     return _sessions[key]

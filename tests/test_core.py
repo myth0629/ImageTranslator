@@ -419,6 +419,92 @@ class TestProTypesetAndCleaning(unittest.TestCase):
             core.render(pil_oval, [r2], font_path=self.font_path, cache=cache)
         self.assertEqual(spy_lobe.call_count, 1)
 
+    def test_leaked_bubble_in_bordered_panel_stays_inside_box(self):
+        img = np.full((320, 420, 3), 255, dtype=np.uint8)
+        # 검은 컷 테두리
+        cv2.rectangle(img, (20, 20), (400, 300), (0, 0, 0), 4)
+        # 왼쪽 캐릭터 영역
+        cv2.rectangle(img, (60, 140), (140, 290), (40, 40, 40), -1)
+        # 오른쪽 눈사람(이중) 말풍선 + 아래쪽 열린 꼬리
+        cv2.ellipse(img, (295, 100), (65, 60), 0, 0, 360, (0, 0, 0), 3)
+        cv2.ellipse(img, (280, 200), (70, 75), 0, 0, 360, (0, 0, 0), 3)
+        cv2.ellipse(img, (295, 100), (62, 57), 0, 0, 360, (255, 255, 255), -1)
+        cv2.ellipse(img, (280, 200), (67, 72), 0, 0, 360, (255, 255, 255), -1)
+        # 꼬리 부분을 흰색으로 열어 컷 내부 흰 배경과 연결
+        cv2.rectangle(img, (255, 260), (305, 285), (255, 255, 255), -1)
+
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        reg = core.Region(230, 50, 345, 260, "orig", "어디가 괜찮다는 거예요?\n자, 어서 가져와요.", "bubble", glyph_size=20)
+        self.assertEqual(core._bubble_area(gray, reg), (230, 50, 345, 260))
+        lobe = core._bubble_lobe(gray, reg)
+        if lobe is not None:
+            lm, ox, oy, _ = lobe
+            _, lx = np.nonzero(lm)
+            self.assertGreater(ox + int(lx.min()), 205)
+
+        out = np.asarray(core.typeset(img, [reg], self.font_path))
+        orig_rgb = img[:, :, ::-1]
+        self.assertTrue(np.array_equal(out[:, :220], orig_rgb[:, :220]))
+
+        # 왼쪽 테두리가 아예 트여 흰 컷 배경과 합쳐진 경우 _bubble_lobe 도 None 으로 포기해야 함
+        open_img = np.full((320, 420), 255, dtype=np.uint8)
+        cv2.rectangle(open_img, (20, 20), (400, 300), 0, 4)
+        cv2.ellipse(open_img, (295, 100), (65, 60), 0, 0, 360, 0, 3)
+        cv2.ellipse(open_img, (280, 200), (70, 75), 0, 0, 360, 0, 3)
+        cv2.rectangle(open_img, (205, 60), (265, 260), 255, -1)
+        self.assertIsNone(core._bubble_lobe(open_img, reg))
+        self.assertEqual(core._bubble_area(open_img, reg), (230, 50, 345, 260))
+
+    def test_closed_snowman_bubble_does_not_spill_outside_box(self):
+        img = np.full((320, 420, 3), 255, dtype=np.uint8)
+        cv2.rectangle(img, (20, 20), (400, 300), (0, 0, 0), 4)
+        # 닫힌 대각선 이중(눈사람) 말풍선
+        cv2.ellipse(img, (300, 95), (58, 55), 0, 0, 360, (0, 0, 0), 3)
+        cv2.ellipse(img, (265, 205), (68, 70), 0, 0, 360, (0, 0, 0), 3)
+        cv2.ellipse(img, (300, 95), (55, 52), 0, 0, 360, (255, 255, 255), -1)
+        cv2.ellipse(img, (265, 205), (65, 67), 0, 0, 360, (255, 255, 255), -1)
+
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        reg = core.Region(215, 50, 345, 255, "orig", "어디가 괜찮다는 거예요?\n자, 어서 가져와요.", "bubble", glyph_size=20)
+        ax1, ay1, ax2, ay2 = core._bubble_area(gray, reg)
+        self.assertGreaterEqual(ax1, reg.x1 - 5)
+        self.assertLessEqual(ax2, reg.x2 + 5)
+
+        out = np.asarray(core.typeset(img, [reg], self.font_path))
+        orig_rgb = img[:, :, ::-1]
+        self.assertTrue(np.array_equal(out[:, : reg.x1 - 4], orig_rgb[:, : reg.x1 - 4]))
+        self.assertTrue(np.array_equal(out[:, reg.x2 + 4 :], orig_rgb[:, reg.x2 + 4 :]))
+
+    def test_thin_diagonal_border_blocked_by_4_connectivity(self):
+        img = np.full((240, 320), 255, dtype=np.uint8)
+        # 1px 대각선 다이아몬드 테두리 (8연결이면 새어 나감, 4연결이면 차단됨)
+        pts = np.array([[160, 40], [240, 120], [160, 200], [80, 120]], dtype=np.int32)
+        cv2.polylines(img, [pts], True, 0, 1)
+        reg = core.Region(130, 85, 190, 155, "orig", "테스트", "bubble", glyph_size=20)
+        lobe = core._bubble_lobe(img, reg)
+        self.assertIsNotNone(lobe)
+        lmask, ox, oy, _ = lobe
+        # 다이아몬드 바깥 꼭짓점 근처(예: (x=20, y=20))로 새지 않아야 함
+        lx_min, lx_max = ox + int(np.nonzero(lmask)[1].min()), ox + int(np.nonzero(lmask)[1].max())
+        ly_min, ly_max = oy + int(np.nonzero(lmask)[0].min()), oy + int(np.nonzero(lmask)[0].max())
+        self.assertGreater(lx_min, 75)
+        self.assertLess(lx_max, 245)
+        self.assertGreater(ly_min, 35)
+        self.assertLess(ly_max, 205)
+
+    def test_normal_oval_bubble_still_expands_cleanly(self):
+        oval = np.full((300, 400), 255, dtype=np.uint8)
+        cv2.ellipse(oval, (200, 150), (70, 80), 0, 0, 360, 0, 4)
+        reg = core.Region(185, 95, 215, 205, "orig", "안녕하세요 반가워요", "bubble", glyph_size=20)
+        lobe = core._bubble_lobe(oval, reg)
+        self.assertIsNotNone(lobe)
+        lmask, ox, oy, _ = lobe
+        ys, xs = np.nonzero(lmask)
+        lx_min, lx_max = ox + int(xs.min()), ox + int(xs.max())
+        self.assertGreater(lx_max - lx_min, reg.w + 40)
+        self.assertGreater(lx_min, 128)
+        self.assertLess(lx_max, 272)
+
 
 if __name__ == "__main__":
     unittest.main()
