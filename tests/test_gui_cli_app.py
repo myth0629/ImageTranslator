@@ -348,6 +348,130 @@ class TestGUI(unittest.TestCase):
         self.assertIsNone(self.win.export_worker)
         self.assertEqual((src / "a.jpg").read_bytes(), before)
 
+    def _pages(self, n):
+        d = self.td / "pages"
+        d.mkdir()
+        for i in range(n):
+            Image.new("RGB", (64, 48), (250, 250, 240 + i)).save(d / f"{i + 1}.jpg", "JPEG", quality=60)
+        self.win.add_paths([str(d)])
+        return self.win.pages
+
+    def _select(self, *rows):
+        self.win._go_row(rows[0])
+        for r in rows:
+            self.win.page_list.item(r).setSelected(True)
+
+    def test_excluded_pages_skip_batch_but_run_when_picked(self):
+        pages = self._pages(4)
+        win = self.win
+        win.set_excluded([0, 2], True)
+        self.assertTrue(win.dirty)
+        self.assertIn("제외", win.page_list.item(0).text())
+        self.assertEqual(win.lbl_page_summary.text(), "0 / 2 완료")
+        yes = gui.QMessageBox.StandardButton.Yes
+        no = gui.QMessageBox.StandardButton.No
+        with mock.patch.object(win, "_start_translate_task") as tr, mock.patch.object(win, "_run_worker") as run, \
+                mock.patch("gui.models.local_detector_ready", return_value=True), \
+                mock.patch("gui.QMessageBox.question", return_value=yes) as ask, \
+                mock.patch("gui.QMessageBox.information") as info:
+            win.start_translate(all_pages=True)
+            self.assertEqual(tr.call_args.args[0], [1, 3])
+            win.start_scan(all_pages=True)
+            self.assertEqual(run.call_args.args[0], [1, 3])
+            # 나머지가 모두 끝난 뒤(전체 다시 실행)에도 제외한 페이지는 들어가지 않음
+            for p in pages:
+                p.regions = [core.Region(5, 5, 30, 25, "hi", "안녕", "bubble")]
+                p.status = gui.Page.DONE
+            win.start_translate(all_pages=True)
+            self.assertEqual(tr.call_args.args[0], [1, 3])
+            win.start_scan(all_pages=True)
+            self.assertEqual(run.call_args.args[0], [1, 3])
+            win.start_box_translate(all_pages=True)
+            self.assertEqual(tr.call_args.args, ([1, 3], "boxes"))
+            # 직접 고르면 제외 상태여도 실행하고, 완료된 페이지는 덮어쓰기 전에 확인
+            ask.reset_mock()
+            win.start_translate(all_pages=False, rows=[0, 1])
+            self.assertEqual(tr.call_args.args[0], [0, 1])
+            ask.assert_called_once()
+            win._go_row(2)
+            win.start_translate(all_pages=False)
+            self.assertEqual(tr.call_args.args[0], [2])
+            tr.reset_mock()
+            ask.return_value = no
+            win.start_translate(all_pages=False, rows=[0, 1])
+            tr.assert_not_called()
+            # 모두 제외하면 안내만
+            win.set_excluded(range(4), True)
+            info.assert_not_called()
+            win.start_translate(all_pages=True)
+            win.start_box_translate(all_pages=True)
+            tr.assert_not_called()
+            self.assertEqual(info.call_count, 2)
+            win.export_results()
+            self.assertEqual(info.call_count, 3)
+        self.assertFalse(win.act_export.isEnabled())
+
+    def test_excluded_state_saved_in_project(self):
+        self._pages(2)
+        self.win.set_excluded([1], True)
+        self.win.project_path = str(self.td / "t.mtproj")
+        self.assertTrue(self.win.save_project())
+        self.win.open_project(self.win.project_path)
+        self.assertEqual([p.excluded for p in self.win.pages], [False, True])
+        self.assertIn("제외", self.win.page_list.item(1).text())
+
+    def test_excluded_pages_exported_as_original_file(self):
+        pages = self._pages(3)
+        for p in pages[:2]:
+            p.regions = [core.Region(5, 5, 30, 25, "hi", "안녕", "bubble")]
+            p.status = gui.Page.DONE
+        self.win.set_excluded([1, 2], True)  # 2쪽은 번역까지 끝난 페이지
+        orig = [Path(p.path).read_bytes() for p in pages]
+
+        def png(as_zip):
+            def setup(dlg):
+                (dlg.rb_zip if as_zip else dlg.rb_folder).setChecked(True)
+                dlg.cb_image_format.setCurrentIndex(dlg.cb_image_format.findData("png"))
+                dlg.chk_json.setChecked(True)
+            return setup
+
+        self._export(self.td, "out", png(False))
+        out = self.td / "out"
+        self.assertEqual({f.name for f in out.iterdir()}, {"1.png", "1.json", "2.jpg", "3.jpg"})
+        self.assertEqual([(out / f"{i}.jpg").read_bytes() for i in (2, 3)], orig[1:])
+        self._export(self.td, "out", png(True))
+        with zipfile.ZipFile(self.td / "out.zip") as zf:
+            self.assertEqual(zf.namelist(), ["1.png", "1.json", "2.jpg", "3.jpg"])
+            self.assertEqual(zf.read("2.jpg"), orig[1])
+
+    def test_page_multi_select_menu_and_remove(self):
+        pages = self._pages(5)
+        win = self.win
+        self._select(0, 1, 3)
+        self.assertEqual(win._selected_rows(), [0, 1, 3])
+        labels = [a.text() for a in win._page_menu(1).actions()]
+        self.assertIn("선택한 3장만 번역", labels)
+        self.assertIn("선택한 3장 작업에서 제외", labels)
+        self.assertNotIn("선택한 3장 제외 해제", labels)
+        self.assertIn("이 페이지 번역", [a.text() for a in win._page_menu(4).actions()])  # 선택 밖을 우클릭
+        next(a for a in win._page_menu(1).actions() if a.text() == "선택한 3장 작업에서 제외").trigger()
+        self.assertEqual([p.excluded for p in pages], [True, True, False, True, False])
+        # 필터로 숨겨진 선택은 대상이 아님
+        self._select(2, 3)
+        win._set_page_filter("wait")
+        self.assertEqual(win._selected_rows(), [2])
+        win._set_page_filter("all")
+        # 페이지를 옮기면 그 페이지만 선택
+        win.step_page(1)
+        self.assertEqual(win._selected_rows(), [win.current])
+        keep = [pages[1], pages[4]]
+        self._select(0, 2, 3)
+        with mock.patch("gui.QMessageBox.question", return_value=gui.QMessageBox.StandardButton.Yes):
+            win.remove_pages(win._selected_rows())
+        self.assertEqual(win.pages, keep)
+        self.assertEqual(win.page_list.count(), 2)
+        self.assertEqual(win._selected_rows(), [win.current])
+
     def test_export_dialog_translates_foreign_title(self):
         d = self.td / "[山田] 夏の終わり [Digital]"
         d.mkdir()

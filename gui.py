@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Callable
 
 from PIL import Image
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -234,6 +234,7 @@ class Page:
         self.thumb: Image.Image | None = None
         self._image: Image.Image | None = None
         self._pinned = False
+        self.excluded = False  # 전체 번역·박스 찾기에서 건너뛰고, 내보낼 때는 원본 그대로
         self.regions: list[Region] = []
         self.result: Image.Image | None = None  # None 이면 필요할 때 다시 그림
         self.status = Page.WAIT
@@ -1353,6 +1354,8 @@ class ExportWorker(QThread):
         """한 페이지를 (필요하면) 그리고 이미지 바이트, 확장자, JSON 텍스트를 만든다. 작업 스레드에서 실행"""
         if self._stop_event.is_set():
             return None
+        if p.excluded:  # 다시 인코딩하지 않고 원본 파일 그대로
+            return Path(p.path).read_bytes(), Path(p.path).suffix, ""
         img = p.result
         if img is None and p.has_output:
             img = render(p.image, p.regions, self.font_path, p.text_mask, self.use_lama, p.cache, font_map=self.font_map)
@@ -1899,6 +1902,7 @@ class MainWindow(QMainWindow):
         self.page_list.setIconSize(QSize(54, 74))
         self.page_list.setMinimumWidth(200)
         self.page_list.setSpacing(2)
+        self.page_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)  # Ctrl/Shift로 여러 장
         self.page_list.currentRowChanged.connect(self.select_page)
         self.page_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.page_list.customContextMenuRequested.connect(self._on_page_list_menu)
@@ -1920,9 +1924,9 @@ class MainWindow(QMainWindow):
         self._register_icon_btn(self.btn_page_down, "chevron_down", variant="icon")
         self.btn_page_down.clicked.connect(lambda: self.move_page(self.current, 1))
         self.btn_page_del = QPushButton("제거")
-        self.btn_page_del.setToolTip("선택한 페이지를 목록에서 제거")
+        self.btn_page_del.setToolTip("선택한 페이지를 목록에서 제거 (여러 장 선택 가능)")
         self._register_icon_btn(self.btn_page_del, "trash", variant="ghost")
-        self.btn_page_del.clicked.connect(lambda: self.remove_page(self.current))
+        self.btn_page_del.clicked.connect(lambda: self.remove_pages(self._selected_rows()))
         page_btns.addWidget(self.btn_page_up)
         page_btns.addWidget(self.btn_page_down)
         page_btns.addStretch()
@@ -2638,14 +2642,17 @@ class MainWindow(QMainWindow):
 
     def _update_page_summary(self):
         total = len(self.pages)
-        done = sum(1 for p in self.pages if p.status == Page.DONE)
-        warns = sum(sum(1 for r in p.regions if r.warn) for p in self.pages)
-        fails = sum(1 for p in self.pages if p.status == Page.FAILED)
+        active = [p for p in self.pages if not p.excluded]
+        n_ex = total - len(active)
+        done = sum(1 for p in active if p.status == Page.DONE)
+        warns = sum(sum(1 for r in p.regions if r.warn) for p in active)
+        fails = sum(1 for p in active if p.status == Page.FAILED)
         if total == 0:
             self.lbl_page_summary.setText("0장")
             self.lbl_page_pos.setText("0 / 0")
         else:
-            self.lbl_page_summary.setText(f"{done} / {total} 완료")
+            self.lbl_page_summary.setText(f"{done} / {len(active)} 완료")
+            self.lbl_page_summary.setToolTip(f"작업에서 제외한 {n_ex}장은 세지 않음" if n_ex else "")
             cur_num = self.current + 1 if 0 <= self.current < total else 0
             self.lbl_page_pos.setText(f"{cur_num} / {total}")
         issues = warns + fails
@@ -2667,6 +2674,8 @@ class MainWindow(QMainWindow):
                 continue
             if self._page_filter == "all":
                 show = True
+            elif p.excluded:
+                show = False
             elif self._page_filter == "wait":
                 show = p.status in (Page.WAIT, Page.RUNNING, Page.SCANNED)
             elif self._page_filter == "done":
@@ -2682,7 +2691,7 @@ class MainWindow(QMainWindow):
         while 0 <= idx < len(self.pages):
             it = self.page_list.item(idx)
             if it is not None and not it.isHidden():
-                self.page_list.setCurrentRow(idx)
+                self._go_row(idx)
                 return
             idx += 1 if delta > 0 else -1
 
@@ -2851,6 +2860,7 @@ class MainWindow(QMainWindow):
                     "abs_path": p.path,
                     "status": p.status if p.status in (Page.DONE, Page.FAILED, Page.SCANNED) else Page.WAIT,
                     "error": p.error,
+                    "excluded": p.excluded,
                     "regions": [r.to_dict() for r in p.regions],
                     "text_mask": p.encoded_mask(),
                 }
@@ -2915,6 +2925,7 @@ class MainWindow(QMainWindow):
                 page.text_mask = models.decode_mask(pd.get("text_mask"))
             except Exception:
                 page.text_mask = None
+            page.excluded = bool(pd.get("excluded", False))
             self._append_page(page)
         self.ed_glossary.setPlainText(data.get("glossary", ""))
         self.ed_auto.setPlainText(data.get("auto_glossary", ""))
@@ -2963,7 +2974,7 @@ class MainWindow(QMainWindow):
         self._update_title()
         if self.pages:
             self._enqueue_thumbs(self.pages)
-            self.page_list.setCurrentRow(0)
+            self._go_row(0)
         self._update_buttons()
         if missing:
             QMessageBox.warning(self, "이미지 없음", "찾을 수 없는 이미지가 있어 빠졌습니다:\n" + "\n".join(missing[:20]))
@@ -3081,7 +3092,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"{len(added_pages)}장 추가 (총 {len(self.pages)}장)")
             self._enqueue_thumbs(added_pages)
             if self.current < 0:
-                self.page_list.setCurrentRow(0)
+                self._go_row(0)
         self._update_buttons()
 
     def add_files(self):
@@ -3113,32 +3124,65 @@ class MainWindow(QMainWindow):
         self._update_status_pills()
         self._update_buttons()
 
+    def _go_row(self, row: int):
+        """그 페이지로 이동하고 그 페이지만 선택"""
+        self.page_list.setCurrentRow(row, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+    def _selected_rows(self) -> list[int]:
+        """페이지 목록에서 고른 행 (필터로 숨겨진 것은 제외). 고른 것이 없으면 현재 페이지"""
+        rows = [i for i in range(len(self.pages)) if self.page_list.item(i).isSelected() and not self.page_list.item(i).isHidden()]
+        return rows or ([self.current] if self.page() is not None else [])
+
+    def set_excluded(self, rows: list[int], excluded: bool):
+        """전체 번역·박스 찾기 대상에서 빼거나 다시 넣는다"""
+        rows = [i for i in rows if 0 <= i < len(self.pages) and self.pages[i].excluded != excluded]
+        if self._busy() or not rows:
+            return
+        for i in rows:
+            self.pages[i].excluded = excluded
+            self._update_list_item(i)
+        self.mark_dirty()
+        self._update_buttons()
+        self.statusBar().showMessage(f"{len(rows)}장 {'작업에서 제외' if excluded else '제외 해제'}", 4000)
+
+    def _page_menu(self, row: int) -> QMenu:
+        rows = self._selected_rows()
+        if row not in rows:
+            rows = [row]
+        many = len(rows) > 1
+        who = f"선택한 {len(rows)}장" if many else "이 페이지"
+        only = "만" if many else ""
+        busy = self._busy()
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+
+        def add(text, fn, enabled=True, tip=""):
+            act = menu.addAction(text)
+            act.setEnabled(not busy and enabled)
+            act.setToolTip(tip)
+            act.triggered.connect(lambda *_: fn())
+
+        add(f"{who}{only} 번역", lambda: self.start_translate(all_pages=False, rows=rows))
+        add(f"{who}{only} 박스 찾기", lambda: self.start_scan(all_pages=False, rows=rows))
+        menu.addSeparator()
+        if any(not self.pages[i].excluded for i in rows):
+            add(
+                f"{who} 작업에서 제외",
+                lambda: self.set_excluded(rows, True),
+                tip="전체 번역·박스 찾기·박스 기준 번역에서 건너뜁니다. 내보낼 때는 원본 이미지가 그대로 들어갑니다.",
+            )
+        if any(self.pages[i].excluded for i in rows):
+            add(f"{who} 제외 해제", lambda: self.set_excluded(rows, False))
+        menu.addSeparator()
+        add("위로 이동", lambda: self.move_page(row, -1), not many and row > 0)
+        add("아래로 이동", lambda: self.move_page(row, 1), not many and row < len(self.pages) - 1)
+        add(f"{who} 제거", lambda: self.remove_pages(rows))
+        return menu
+
     def _on_page_list_menu(self, pos):
         item = self.page_list.itemAt(pos)
-        if item is None:
-            return
-        row = self.page_list.row(item)
-        menu = QMenu(self)
-        busy = self._busy()
-        act_up = menu.addAction("위로 이동")
-        act_up.setEnabled(not busy and row > 0)
-        act_down = menu.addAction("아래로 이동")
-        act_down.setEnabled(not busy and row < len(self.pages) - 1)
-        menu.addSeparator()
-        act_tr = menu.addAction("이 페이지 번역")
-        act_tr.setEnabled(not busy)
-        act_rm = menu.addAction("이 페이지 제거")
-        act_rm.setEnabled(not busy)
-        chosen = menu.exec(self.page_list.mapToGlobal(pos))
-        if chosen is act_up:
-            self.move_page(row, -1)
-        elif chosen is act_down:
-            self.move_page(row, 1)
-        elif chosen is act_tr:
-            self.page_list.setCurrentRow(row)
-            self.start_translate(all_pages=False)
-        elif chosen is act_rm:
-            self.remove_page(row)
+        if item is not None:
+            self._page_menu(self.page_list.row(item)).exec(self.page_list.mapToGlobal(pos))
 
     def move_page(self, row: int, delta: int):
         if self._busy() or not (0 <= row < len(self.pages)):
@@ -3150,7 +3194,7 @@ class MainWindow(QMainWindow):
         self.page_list.blockSignals(True)
         item = self.page_list.takeItem(row)
         self.page_list.insertItem(new_row, item)
-        self.page_list.setCurrentRow(new_row)
+        self._go_row(new_row)
         self.page_list.blockSignals(False)
         for i in range(min(row, new_row), max(row, new_row) + 1):
             self._update_list_item(i)
@@ -3159,18 +3203,27 @@ class MainWindow(QMainWindow):
         self._update_buttons()
 
     def remove_page(self, row: int):
-        if self._busy() or not (0 <= row < len(self.pages)):
+        self.remove_pages([row])
+
+    def remove_pages(self, rows: list[int]):
+        rows = sorted({i for i in rows if 0 <= i < len(self.pages)}, reverse=True)
+        if self._busy() or not rows:
             return
-        page = self.pages.pop(row)
-        page._pinned = False
-        page.release_memory()
-        with Page._lru_lock:
-            Page._image_lru.pop(id(page), None)
+        if len(rows) > 1 and QMessageBox.question(
+            self, "페이지 제거", f"선택한 {len(rows)}장을 목록에서 뺄까요? (원본 파일은 지워지지 않습니다)"
+        ) != QMessageBox.StandardButton.Yes:
+            return
         self.page_list.blockSignals(True)
-        self.page_list.takeItem(row)
-        new_row = min(row, len(self.pages) - 1) if self.pages else -1
+        for row in rows:
+            page = self.pages.pop(row)
+            page._pinned = False
+            page.release_memory()
+            with Page._lru_lock:
+                Page._image_lru.pop(id(page), None)
+            self.page_list.takeItem(row)
+        new_row = min(rows[-1], len(self.pages) - 1) if self.pages else -1
         if new_row >= 0:
-            self.page_list.setCurrentRow(new_row)
+            self._go_row(new_row)
         self.page_list.blockSignals(False)
         for i in range(len(self.pages)):
             self._update_list_item(i)
@@ -3211,8 +3264,11 @@ class MainWindow(QMainWindow):
         n_warn = sum(1 for r in page.regions if r.warn)
         if n_warn:
             extra += f" · 주의 {n_warn}"
-        item.setText(f"{idx + 1}. {page.name}\n{mark} {page.status}{extra}")
-        item.setToolTip(page.error or page.path)
+        excluded = page.excluded and page.status != Page.RUNNING
+        state = "⊘ 제외" if excluded else f"{mark} {page.status}"
+        item.setText(f"{idx + 1}. {page.name}\n{state}{extra}")
+        tip = "작업에서 제외됨: 전체 번역·박스 찾기에서 건너뛰고, 내보낼 때는 원본 그대로 저장\n" if excluded else ""
+        item.setToolTip(tip + (page.error or page.path))
         t = ui_style.get_tokens(self._theme)
         color_hex = {
             Page.DONE: t["success"],
@@ -3220,6 +3276,8 @@ class MainWindow(QMainWindow):
             Page.RUNNING: t["accent"],
             Page.SCANNED: t["accent"],
         }.get(page.status, t["text"])
+        if excluded:
+            color_hex = t["text_muted"]
         item.setForeground(QColor(color_hex))
         self._apply_page_filter()
         self._update_page_summary()
@@ -3913,14 +3971,22 @@ class MainWindow(QMainWindow):
             text = self.ed_auto.toPlainText().rstrip()
             self.ed_auto.setPlainText((text + "\n" if text else "") + "\n".join(dict.fromkeys(new)))
 
-    def start_scan(self, all_pages: bool):
+    def _batch_rows(self) -> list[int]:
+        """'전체' 작업 대상: 제외하지 않은 페이지"""
+        rows = [i for i, p in enumerate(self.pages) if not p.excluded]
+        if self.pages and not rows:
+            QMessageBox.information(self, "작업할 페이지 없음", "모든 페이지가 작업에서 제외되어 있습니다. 페이지 목록에서 우클릭해 제외를 해제하세요.")
+        return rows
+
+    def start_scan(self, all_pages: bool, rows: list[int] | None = None):
         """[1차 스캔] 로컬 감지 모델로 박스만 찾는다. 이후 박스를 고치고 [박스 기준 번역]"""
         if self._busy() or not self.pages:
             return
         if all_pages:
-            indices = [i for i, p in enumerate(self.pages) if not p.regions] or list(range(len(self.pages)))
+            batch = self._batch_rows()
+            indices = [i for i in batch if not self.pages[i].regions] or batch
         else:
-            indices = [self.current] if self.current >= 0 else []
+            indices = rows if rows is not None else [self.current] if self.current >= 0 else []
         if not indices:
             return
         if any(self.pages[i].regions for i in indices) and QMessageBox.question(
@@ -3941,9 +4007,12 @@ class MainWindow(QMainWindow):
         if self._busy():
             return
         if all_pages:
-            indices = [i for i, p in enumerate(self.pages) if p.regions and p.status == Page.SCANNED]
+            batch = self._batch_rows()
+            if not batch:
+                return
+            indices = [i for i in batch if self.pages[i].regions and self.pages[i].status == Page.SCANNED]
             if not indices:
-                indices = [i for i, p in enumerate(self.pages) if p.regions]
+                indices = [i for i in batch if self.pages[i].regions]
                 if indices and QMessageBox.question(
                     self, "박스 기준 번역", "박스 확인 상태인 페이지가 없습니다. 박스가 있는 모든 페이지를 다시 번역할까요?"
                 ) != QMessageBox.StandardButton.Yes:
@@ -3955,18 +4024,20 @@ class MainWindow(QMainWindow):
             return
         self._start_translate_task(indices, "boxes")
 
-    def start_translate(self, all_pages: bool):
+    def start_translate(self, all_pages: bool, rows: list[int] | None = None):
+        """rows: 직접 고른 페이지 (제외 상태여도 실행). 없으면 전체 또는 현재 페이지"""
         if self._busy():
             return
         if all_pages:
-            indices = [i for i, p in enumerate(self.pages) if p.status != Page.DONE] or list(range(len(self.pages)))
+            batch = self._batch_rows()
+            indices = [i for i in batch if self.pages[i].status != Page.DONE] or batch
         else:
-            indices = [self.current] if self.current >= 0 else []
+            indices = rows if rows is not None else [self.current] if self.current >= 0 else []
         if not indices:
             return
         manual = [i for i in indices if self.pages[i].regions and self.pages[i].status != Page.DONE]
-        if not all_pages and self.page() and self.page().regions:
-            manual = [self.current]
+        if not all_pages:  # 직접 고른 페이지는 완료된 것도 덮어쓰므로 확인
+            manual = [i for i in indices if self.pages[i].regions]
         if manual and QMessageBox.question(
             self, "다시 번역", "이미 박스/번역이 있는 페이지는 새 결과로 덮어씁니다. 계속할까요?"
         ) != QMessageBox.StandardButton.Yes:
@@ -4174,8 +4245,8 @@ class MainWindow(QMainWindow):
     def export_results(self):
         if self._busy():
             return
-        done = [p for p in self.pages if p.has_output]
-        if not done:
+        done = [p for p in self.pages if p.excluded or p.has_output]  # 제외한 페이지는 원본 그대로 넣는다
+        if all(p.excluded for p in done):
             QMessageBox.information(self, "내보내기", "아직 번역된 페이지가 없습니다.")
             return
         author, title, src_title, need_tr = self._work_info()
@@ -4360,14 +4431,14 @@ class MainWindow(QMainWindow):
         self.act_all.setEnabled(has and not busy)
         self.act_scan.setEnabled(has and not busy)
         self.act_scan_one.setEnabled(self.current >= 0 and not busy)
-        self.act_box_tr.setEnabled(not busy and any(p.regions for p in self.pages))
+        self.act_box_tr.setEnabled(not busy and any(p.regions and not p.excluded for p in self.pages))
         self.act_box_tr_one.setEnabled(not busy and bool(cur_page and cur_page.regions))
         self.act_one.setEnabled(self.current >= 0 and not busy)
         self.act_stop.setEnabled(bool(self.worker and self.worker.isRunning()))
         self.act_clear.setEnabled(has and not busy)
         self.act_edit.setEnabled(self.current >= 0 and not busy)
         self.act_boxes.setEnabled(self.current >= 0 and not busy)
-        self.act_export.setEnabled(not busy and any(p.has_output for p in self.pages))
+        self.act_export.setEnabled(not busy and any(p.has_output and not p.excluded for p in self.pages))
         self.act_undo.setEnabled(not busy and bool(cur_page and cur_page.undo_stack))
         self.act_redo.setEnabled(not busy and bool(cur_page and cur_page.redo_stack))
         self.btn_del.setEnabled(not busy and self.current >= 0)
