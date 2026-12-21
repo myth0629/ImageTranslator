@@ -720,6 +720,16 @@ class TestWorkName(unittest.TestCase):
         for name, want in cases.items():
             self.assertEqual(core.parse_work_name(name), want, name)
 
+    def test_zip_member_name_restores_legacy_encoding(self):
+        import zipfile
+
+        for enc, name in (("cp932", "第1話/ページ01.jpg"), ("cp949", "1화/표지.jpg"), ("utf-8", "표지.jpg"), ("ascii", "001.jpg")):
+            info = zipfile.ZipInfo(name.encode(enc).decode("cp437"))
+            self.assertEqual(core.zip_member_name(info), name)
+        info = zipfile.ZipInfo("표지.jpg")
+        info.flag_bits = 0x800
+        self.assertEqual(core.zip_member_name(info), "표지.jpg")
+
     def test_guess_source_and_safe_name(self):
         self.assertEqual(core.guess_work_source(["C:/x/Downloads/[作者] 本/001.jpg"]), "[作者] 本")
         self.assertEqual(core.guess_work_source(["C:/x/Downloads/MyTitle_01.jpg"]), "MyTitle")

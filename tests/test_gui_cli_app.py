@@ -361,6 +361,77 @@ class TestGUI(unittest.TestCase):
         for r in rows:
             self.win.page_list.item(r).setSelected(True)
 
+    def _zip(self, name, members, compress=zipfile.ZIP_DEFLATED):
+        import io
+
+        path = self.td / name
+        with zipfile.ZipFile(path, "w", compress) as zf:
+            for i, m in enumerate(members):
+                buf = io.BytesIO()
+                Image.new("RGB", (64, 48), (250, 240, i)).save(buf, "JPEG" if m.endswith("jpg") else "PNG")
+                zf.writestr(m, buf.getvalue() if m.endswith(("jpg", "png")) else b"text")
+        return path
+
+    def test_add_zip_reads_pages_in_order_without_extracting(self):
+        z1 = self._zip("[山田] 本 1.zip", ["v/vol.10/1.jpg", "v/vol.2/10.jpg", "v/vol.2/2.png", "v/info.txt", "__MACOSX/v/._1.jpg", "../out.jpg"])
+        z2 = self._zip("[山田] 本 2.cbz", ["1.jpg", "2.jpg"], zipfile.ZIP_STORED)
+        before = {f.name for f in self.td.iterdir()}
+        self.win.add_paths([str(z2), str(z1)])
+        got = [(Path(p.path).suffix, p.member) for p in self.win.pages]
+        self.assertEqual(got, [(".zip", m) for m in ("../out.jpg", "v/vol.2/2.png", "v/vol.2/10.jpg", "v/vol.10/1.jpg")] + [(".cbz", "1.jpg"), (".cbz", "2.jpg")])
+        self.win.add_paths([str(z1)])  # 같은 ZIP을 다시 넣어도 중복되지 않음
+        self.assertEqual(len(self.win.pages), 6)
+        self.assertEqual(self.win.pages[1].image.size, (64, 48))
+        self.assertEqual({f.name for f in self.td.iterdir()} - {"settings.ini"}, before - {"settings.ini"})
+        self.assertEqual(self.win._work_info()[:2], ("山田", "本 1"))
+
+    def test_bad_zip_is_reported_and_others_still_added(self):
+        bad = self.td / "bad.zip"
+        bad.write_bytes(b"not a zip")
+        empty = self._zip("empty.zip", ["readme.txt"])
+        locked = self._zip("locked.zip", ["1.jpg"])
+        data = bytearray(locked.read_bytes())
+        data[6] |= 1
+        data[data.index(b"PK\x01\x02") + 8] |= 1
+        locked.write_bytes(data)
+        ok = self._make_img("ok.png")
+        with mock.patch("gui.QMessageBox.warning") as warn:
+            self.win.add_paths([str(p) for p in (bad, empty, locked, ok)])
+        self.assertEqual([p.name for p in self.win.pages], ["ok.png"])
+        msg = warn.call_args.args[2]
+        for word in ("손상", "이미지가 없습니다", "암호"):
+            self.assertIn(word, msg)
+
+    def test_zip_pages_project_and_export(self):
+        z = self._zip("[작가] 제목.zip", ["a/1.jpg", "b/1.jpg"])
+        before = z.read_bytes()
+        self.win.add_paths([str(z)])
+        self.win.project_path = str(self.td / "t.mtproj")
+        self.win.set_excluded([1], True)
+        self.assertTrue(self.win.save_project())
+        self.win.open_project(self.win.project_path)
+        pages = self.win.pages
+        self.assertEqual([p.member for p in pages], ["a/1.jpg", "b/1.jpg"])
+        pages[0].regions = [core.Region(5, 5, 30, 25, "hi", "안녕", "bubble")]
+        pages[0].status = gui.Page.DONE
+        # ZIP 옆에 같은 이름의 폴더로 내보내기
+        self._export(self.td, "제목", lambda dlg: dlg.ed_author.setText("작가"))
+        out = self.td / "[작가] 제목"
+        self.assertEqual({f.name for f in out.iterdir()}, {"1.jpg", "1.json", "1_2.jpg"})
+        with zipfile.ZipFile(z) as zf:
+            self.assertEqual((out / "1_2.jpg").read_bytes(), zf.read("b/1.jpg"))
+
+        # 원본 ZIP 자리에 ZIP으로 내보내면 중단
+        def same_zip(dlg):
+            dlg.ed_author.setText("작가")
+            dlg.rb_zip.setChecked(True)
+
+        with mock.patch("gui.QMessageBox.warning") as warn:
+            self._export(self.td, "제목", same_zip)
+        warn.assert_called_once()
+        self.assertIsNone(self.win.export_worker)
+        self.assertEqual(z.read_bytes(), before)
+
     def test_excluded_pages_skip_batch_but_run_when_picked(self):
         pages = self._pages(4)
         win = self.win

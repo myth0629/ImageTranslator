@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import html
+import contextlib
 import io
 import json
 import os
@@ -86,6 +87,7 @@ from PySide6.QtWidgets import (
 
 from core import (
     DEFAULT_MODEL,
+    IMAGE_EXT,
     MODEL_CHOICES,
     MODES,
     SERVICE_TIERS,
@@ -108,14 +110,18 @@ from core import (
     translate_crops,
     translate_image,
     translate_regions,
+    safe_filename,
     unique_stem,
+    zip_images,
+    zip_member_name,
 )
 import models
 import ui_style
 import updater
 from version import APP_TITLE, APP_VERSION, GITHUB_REPO
 
-IMG_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+IMG_EXT = IMAGE_EXT
+ZIP_EXT = {".zip", ".cbz"}
 PROJECT_EXT = ".mtproj"
 KINDS = {"bubble": "말풍선", "narration": "나레이션", "sfx": "효과음", "sign": "간판/기타"}
 KIND_BY_LABEL = {v: k for k, v in KINDS.items()}
@@ -225,10 +231,16 @@ class Page:
     _image_lru: OrderedDict[int, "Page"] = OrderedDict()
     _lru_lock = threading.Lock()
 
-    def __init__(self, path: str):
-        self.path = path
-        self.name = Path(path).name
-        with Image.open(path) as im:
+    def __init__(self, path: str, member: str | None = None):
+        self.path = path  # 이미지 파일, 또는 member가 있으면 그것이 들어 있는 ZIP
+        self.member = member
+        if member is None:
+            self.name = Path(path).name
+        else:
+            with zipfile.ZipFile(path) as zf:
+                inner = Path(zip_member_name(zf.getinfo(member)))
+            self.name = safe_filename(inner.stem) + inner.suffix
+        with self.open_source() as f, Image.open(f) as im:
             self.size = im.size
             self.src_format = im.format or ""  # 확장자가 아니라 실제 형식 (내보내기 때 사용)
         self.thumb: Image.Image | None = None
@@ -244,6 +256,25 @@ class Page:
         self.cache: dict = {}  # 지우기 결과 캐시 (번역문만 바뀌면 재사용)
         self.undo_stack: list[list[dict]] = []
         self.redo_stack: list[list[dict]] = []
+
+    @contextlib.contextmanager
+    def open_source(self):
+        """원본 이미지 파일을 읽기용으로 연다 (ZIP 안의 파일이면 압축을 풀지 않고 바로)"""
+        if self.member is None:
+            with open(self.path, "rb") as f:
+                yield f
+        else:
+            with zipfile.ZipFile(self.path) as zf, zf.open(self.member) as f:
+                yield f
+
+    @property
+    def source_label(self) -> str:
+        return self.path if self.member is None else f"{self.path} › {self.name}"
+
+    @property
+    def work_path(self) -> str:
+        """작품명을 뽑을 경로. ZIP은 같은 이름의 폴더에 들어 있는 것처럼 다룬다"""
+        return self.path if self.member is None else str(Path(self.path).with_suffix("") / self.name)
 
     @property
     def text_mask(self):
@@ -283,7 +314,7 @@ class Page:
         with Page._lru_lock:
             img = self._image
         if img is None:
-            with Image.open(self.path) as im:
+            with self.open_source() as f, Image.open(f) as im:
                 loaded = im.convert("RGB")
             with Page._lru_lock:
                 if self._image is None:
@@ -1226,7 +1257,7 @@ class ThumbWorker(QThread):
             if page.thumb is not None:
                 continue
             try:
-                with Image.open(page.path) as im:
+                with page.open_source() as f, Image.open(f) as im:
                     thumb = im.convert("RGB")
                 thumb.thumbnail((112, 152))
                 page.thumb = thumb
@@ -1355,7 +1386,8 @@ class ExportWorker(QThread):
         if self._stop_event.is_set():
             return None
         if p.excluded:  # 다시 인코딩하지 않고 원본 파일 그대로
-            return Path(p.path).read_bytes(), Path(p.path).suffix, ""
+            with p.open_source() as f:
+                return f.read(), Path(p.name).suffix, ""
         img = p.result
         if img is None and p.has_output:
             img = render(p.image, p.regions, self.font_path, p.text_mask, self.use_lama, p.cache, font_map=self.font_map)
@@ -2074,12 +2106,12 @@ class MainWindow(QMainWindow):
         self.lbl_drop_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         dcl.addWidget(self.lbl_drop_icon)
 
-        drop_title = QLabel("만화 이미지나 폴더를 끌어다 놓으세요")
+        drop_title = QLabel("만화 이미지·폴더·ZIP을 끌어다 놓으세요")
         drop_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         drop_title.setStyleSheet("font-size: 16px; font-weight: 700;")
         dcl.addWidget(drop_title)
 
-        drop_sub = QLabel("PNG · JPG · WEBP · BMP 이미지 또는 .mtproj 프로젝트 파일을 지원합니다.")
+        drop_sub = QLabel("PNG · JPG · WEBP · BMP 이미지, 이미지가 든 ZIP(CBZ), .mtproj 프로젝트 파일을 지원합니다.")
         drop_sub.setObjectName("MutedLabel")
         drop_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         drop_sub.setWordWrap(True)
@@ -2547,7 +2579,7 @@ class MainWindow(QMainWindow):
         sb.addPermanentWidget(self.lbl_status_usage)
         sb.addPermanentWidget(self.lbl_status_model)
         sb.addPermanentWidget(self.lbl_status_img)
-        sb.showMessage("이미지를 창에 끌어다 놓거나 [이미지 추가]를 누르세요.")
+        sb.showMessage("이미지나 ZIP을 창에 끌어다 놓거나 [이미지 추가]를 누르세요.")
 
     # ===== 테마 & 패널 토글 ==================================================
     def set_theme(self, theme: str):
@@ -2858,6 +2890,7 @@ class MainWindow(QMainWindow):
                 {
                     "path": rel(p.path),
                     "abs_path": p.path,
+                    "member": p.member,
                     "status": p.status if p.status in (Page.DONE, Page.FAILED, Page.SCANNED) else Page.WAIT,
                     "error": p.error,
                     "excluded": p.excluded,
@@ -2914,7 +2947,7 @@ class MainWindow(QMainWindow):
                 missing.append(pd.get("path"))
                 continue
             try:
-                page = Page(src)
+                page = Page(src, pd.get("member"))
             except Exception as e:
                 missing.append(f"{pd.get('path')} ({e})")
                 continue
@@ -3064,6 +3097,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("작업 중에는 페이지를 추가할 수 없습니다.", 4000)
             return
         files: list[str] = []
+        zips: list[str] = []
         for p in paths:
             pp = Path(p)
             if pp.is_dir():
@@ -3073,20 +3107,13 @@ class MainWindow(QMainWindow):
                 return
             elif pp.suffix.lower() in IMG_EXT:
                 files.append(str(pp))
-        existing = {str(Path(pg.path).resolve()) for pg in self.pages}
-        added_pages: list[Page] = []
-        for f in sorted(files, key=natural_key):
-            rf = str(Path(f).resolve())
-            if rf in existing:
-                continue
-            try:
-                pg = Page(rf)
-                self._append_page(pg)
-            except Exception as e:
-                self.statusBar().showMessage(f"열 수 없음: {Path(f).name} ({e})")
-                continue
-            existing.add(rf)
-            added_pages.append(pg)
+            elif pp.suffix.lower() in ZIP_EXT:
+                zips.append(str(pp))
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            added_pages, problems = self._add_sources(files, zips)
+        finally:
+            QApplication.restoreOverrideCursor()
         if added_pages:
             self.mark_dirty()
             self.statusBar().showMessage(f"{len(added_pages)}장 추가 (총 {len(self.pages)}장)")
@@ -3094,10 +3121,45 @@ class MainWindow(QMainWindow):
             if self.current < 0:
                 self._go_row(0)
         self._update_buttons()
+        if problems:
+            more = f"\n…외 {len(problems) - 10}개" if len(problems) > 10 else ""
+            QMessageBox.warning(self, "열 수 없는 파일", "\n".join(problems[:10]) + more)
+
+    def _add_sources(self, files: list[str], zips: list[str]) -> tuple[list[Page], list[str]]:
+        """이미지 파일과 ZIP 안의 이미지를 페이지로 추가. (추가한 페이지, 열지 못한 이유들)"""
+        problems: list[str] = []
+        sources: list[tuple[str, str | None]] = [(str(Path(f).resolve()), None) for f in sorted(files, key=natural_key)]
+        for z in sorted(zips, key=natural_key):  # ZIP끼리 페이지가 섞이지 않게 하나씩 이어 붙인다
+            try:
+                members = zip_images(z)
+                if not members:
+                    raise ValueError("안에 이미지가 없습니다")
+                sources += [(str(Path(z).resolve()), m) for m in members]
+            except zipfile.BadZipFile:
+                problems.append(f"{Path(z).name}: ZIP 파일이 손상되었습니다")
+            except Exception as e:
+                problems.append(f"{Path(z).name}: {e}")
+        existing = {(str(Path(pg.path).resolve()), pg.member) for pg in self.pages}
+        added: list[Page] = []
+        for src in sources:
+            if src in existing:
+                continue
+            try:
+                pg = Page(*src)
+            except Exception as e:
+                problems.append(f"{Path(src[0]).name}{' › ' + src[1] if src[1] else ''}: {e}")
+                continue
+            self._append_page(pg)
+            existing.add(src)
+            added.append(pg)
+        return added, problems
 
     def add_files(self):
         files, _ = QFileDialog.getOpenFileNames(
-            self, "만화 이미지 선택", self.settings.value("last_dir", ""), "이미지 (*.png *.jpg *.jpeg *.webp *.bmp)"
+            self,
+            "만화 이미지·ZIP 선택",
+            self.settings.value("last_dir", ""),
+            "이미지·ZIP (*.png *.jpg *.jpeg *.webp *.bmp *.zip *.cbz)",
         )
         if files:
             self.settings.setValue("last_dir", str(Path(files[0]).parent))
@@ -3268,7 +3330,7 @@ class MainWindow(QMainWindow):
         state = "⊘ 제외" if excluded else f"{mark} {page.status}"
         item.setText(f"{idx + 1}. {page.name}\n{state}{extra}")
         tip = "작업에서 제외됨: 전체 번역·박스 찾기에서 건너뛰고, 내보낼 때는 원본 그대로 저장\n" if excluded else ""
-        item.setToolTip(tip + (page.error or page.path))
+        item.setToolTip(tip + (page.error or page.source_label))
         t = ui_style.get_tokens(self._theme)
         color_hex = {
             Page.DONE: t["success"],
@@ -4236,7 +4298,7 @@ class MainWindow(QMainWindow):
     def _work_info(self) -> tuple[str, str, str, bool]:
         """(작가, 제목, 원래 제목, 제목 번역 필요 여부). 프로젝트에 저장된 값이 있으면 그것을 쓴다"""
         meta = self.export_meta or {}
-        source = guess_work_source([p.path for p in self.pages])
+        source = guess_work_source([p.work_path for p in self.pages])
         author, src_title = parse_work_name(source)
         if meta.get("source") == source and meta.get("title"):
             return meta.get("author", author), meta["title"], src_title, False
@@ -4266,7 +4328,12 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         target = dlg.target()
-        if not dlg.rb_zip.isChecked() and any(Path(p.path).resolve().parent == target.resolve() for p in self.pages):
+        if any(p.member is not None and Path(p.path).resolve() == target.resolve() for p in self.pages):
+            QMessageBox.warning(self, "내보내기", f"원본 ZIP과 같은 파일이라 원본을 덮어쓰게 됩니다.\n저장 위치나 제목을 바꿔 주세요.\n{target}")
+            return
+        if not dlg.rb_zip.isChecked() and any(
+            p.member is None and Path(p.path).resolve().parent == target.resolve() for p in self.pages
+        ):
             # 같은 형식으로 저장하면 파일 이름까지 같아 원본을 덮어쓰게 된다
             QMessageBox.warning(
                 self,
@@ -4279,7 +4346,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("export_json", dlg.chk_json.isChecked())
         self.settings.setValue("export_format", dlg.cb_image_format.currentData())
         new_meta = {
-            "source": guess_work_source([p.path for p in self.pages]),
+            "source": guess_work_source([p.work_path for p in self.pages]),
             "author": dlg.ed_author.text().strip(),
             "title": dlg.ed_title.text().strip(),
         }

@@ -16,8 +16,9 @@ import random
 import re
 import threading
 import time
+import zipfile
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Literal, Optional
 
 import cv2
@@ -2360,6 +2361,51 @@ def natural_key(p: str | Path):
     return [(0, int(t), "") if t.isdigit() else (1, 0, t.lower()) for t in re.split(r"(\d+)", pp.stem)] + [
         (-1, 0, pp.suffix.lower())
     ]
+
+
+# ---------------------------------------------------------------------------
+# ZIP 안의 이미지 (압축을 풀지 않고 바로 읽는다)
+# ---------------------------------------------------------------------------
+
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
+def zip_member_name(info: zipfile.ZipInfo) -> str:
+    """ZIP 안 파일의 표시용 이름. UTF-8 표시가 없는 옛 ZIP은 일본어·한국어 이름이 깨지므로 되살린다"""
+    if info.flag_bits & 0x800:
+        return info.filename
+    try:
+        raw = info.filename.encode("cp437")
+    except UnicodeEncodeError:
+        return info.filename
+    found = {}
+    for enc in ("utf-8", "cp932", "cp949"):
+        try:
+            found[enc] = raw.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    if "utf-8" in found:
+        return found["utf-8"]
+    if re.search(r"[\u3041-\u30fe]", found.get("cp932", "")):  # 전각 가나가 나오면 일본어
+        return found["cp932"]
+    return found.get("cp949") or found.get("cp932") or info.filename
+
+
+def zip_images(path: str | Path) -> list[str]:
+    """ZIP 안의 이미지 파일들(하위 폴더 포함)을 폴더별·숫자 순서로 돌려준다."""
+    with zipfile.ZipFile(path) as zf:
+        found = []
+        for info in zf.infolist():
+            parts = PurePosixPath(zip_member_name(info).replace("\\", "/")).parts
+            if info.is_dir() or not parts or "__MACOSX" in parts or parts[-1].startswith("."):
+                continue
+            if PurePosixPath(parts[-1]).suffix.lower() in IMAGE_EXT:
+                if info.flag_bits & 0x1:
+                    raise ValueError("암호가 걸린 ZIP입니다")
+                # natural_key는 확장자를 떼므로, 폴더 이름("vol.10")이 잘리지 않게 가짜 확장자를 붙인다
+                key = [natural_key(d + ".d") for d in parts[:-1]] + [natural_key(parts[-1])]
+                found.append((key, info.filename))
+    return [name for _, name in sorted(found)]
 
 
 # ---------------------------------------------------------------------------
