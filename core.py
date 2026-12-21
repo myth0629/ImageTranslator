@@ -1029,13 +1029,6 @@ def _tokenize_para(
     return tokens
 
 
-def _join_tokens(tokens: list[tuple[str, bool]], i: int, j: int) -> str:
-    parts = [tokens[i][0]]
-    for k in range(i + 1, j):
-        parts.append((" " if tokens[k][1] else "") + tokens[k][0])
-    return "".join(parts)
-
-
 def _segments(
     tokens: list[tuple[str, bool]],
     measure: Callable[[str], float],
@@ -1318,27 +1311,18 @@ def _span(inner: np.ndarray, top: float, lh: int, cx: float):
     return (starts[j] + ends[j]) / 2, int(ends[j] - starts[j])
 
 
-def _wrap_var(
+def _wrap_var_once(
     text: str,
-    font,
+    measure: Callable[[str], float],
     widths: list[float],
     allow_break: bool,
-    measure: Optional[Callable[[str], float]] = None,
+    split_limit: float,
 ) -> Optional[list[str]]:
-    """줄마다 폭이 다른 균형(DP) 줄바꿈 (타원이면 가운데 줄이 길고 균형 있게 배치).
-
-    가장 넓은 줄에도 안 들어가는 긴 어절은 글자 단위로 쪼개, 좁은 줄(타원 위/아래)에서도
-    각 줄 폭에 맞춰 끊을 수 있게 한다."""
-    if not widths:
-        return None
     max_any = max(widths)
-    if max_any <= 0:
-        return None
-    measure = measure or _measurer(font)
     tokens: list[tuple[str, bool]] = []
     must_new: list[bool] = []
     for p_idx, para in enumerate(text.split("\n")):
-        ptoks = _tokenize_para(para, measure, max_any, allow_break, char_split=True)
+        ptoks = _tokenize_para(para, measure, split_limit, allow_break, char_split=True)
         if ptoks is None:
             return None
         for t_idx, tok in enumerate(ptoks):
@@ -1393,6 +1377,31 @@ def _wrap_var(
     if i < M:
         return None
     return lines
+
+
+def _wrap_var(
+    text: str,
+    font,
+    widths: list[float],
+    allow_break: bool,
+    measure: Optional[Callable[[str], float]] = None,
+) -> Optional[list[str]]:
+    """줄마다 폭이 다른 균형(DP) 줄바꿈 (타원이면 가운데 줄이 길고 균형 있게 배치).
+
+    가장 넓은 줄에도 안 들어가는 긴 어절은 글자 단위로 쪼개, 좁은 줄(타원 위/아래)에서도
+    각 줄 폭에 맞춰 끊을 수 있게 한다. 실패 시 가장 좁은 줄 기준으로 1회 재시도한다."""
+    if not widths:
+        return None
+    max_any = max(widths)
+    if max_any <= 0:
+        return None
+    measure = measure or _measurer(font)
+    res = _wrap_var_once(text, measure, widths, allow_break, split_limit=max_any)
+    if res is None and allow_break:
+        min_pos = min((w for w in widths if w > 0), default=0.0)
+        if 0 < min_pos < max_any:
+            res = _wrap_var_once(text, measure, widths, allow_break, split_limit=min_pos)
+    return res
 
 
 def _layout_shape(text, font, inner, cx, cy, lh, allow_break, stroke_w: int = 0, scale_x: float = 1.0):

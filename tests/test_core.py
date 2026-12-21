@@ -311,6 +311,17 @@ class TestProTypesetAndCleaning(unittest.TestCase):
         self.assertIsNotNone(lines2)
         self.assertTrue(all(l[0] not in core._NO_LINE_START for l in lines2))
 
+    def test_wrap_var_breaks_first_word_wider_than_narrow_line(self):
+        # 첫 어절("안녕하세요", 5자)이 첫 줄(3자)보단 길고 둘째 줄(6자)보단 짧은 경우에도 재시도로 성공
+        f = core._font(self.font_path, 16)
+        ch = f.getlength("가")
+        widths = [ch * 3 + 1, ch * 6 + 1, ch * 6 + 1]
+        lines = core._wrap_var("안녕하세요 정말 반갑습니다", f, widths, allow_break=True)
+        self.assertIsNotNone(lines)
+        self.assertEqual("".join(l.replace(" ", "") for l in lines), "안녕하세요정말반갑습니다")
+        for line, w in zip(lines, widths):
+            self.assertLessEqual(f.getlength(line), w * 1.04)
+
     def test_fit_with_scale_compresses_narrow_box(self):
         text = "안녕하세요 반갑습니다"
         sz_n, _, sc_n = core._fit_with_scale(text, self.font_path, 110, 80, 32)
