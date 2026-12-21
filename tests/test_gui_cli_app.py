@@ -230,6 +230,41 @@ class TestGUI(unittest.TestCase):
             self.win._on_update_checked(info_same, manual=False)
         info_mock.assert_not_called()
 
+    def test_device_and_per_kind_font_settings_persist(self):
+        import models
+
+        orig_dev = models.get_device_mode()
+        try:
+            self.win.ed_font_narration.setText("C:/fonts/narr.ttf")
+            self.win.ed_font_sfx.setText("C:/fonts/sfx.ttf")
+            self.win.cb_device.setCurrentIndex(self.win.cb_device.findData("cpu"))
+            self.win.on_device_changed()
+            self.assertEqual(models.get_device_mode(), "cpu")
+            self.assertEqual(
+                self.win._font_map(),
+                {"narration": "C:/fonts/narr.ttf", "sfx": "C:/fonts/sfx.ttf"},
+            )
+            self.win._save_settings()
+            self.win.ed_font_narration.clear()
+            self.win.ed_font_sfx.clear()
+            self.win.cb_device.setCurrentIndex(self.win.cb_device.findData("auto"))
+            self.win._load_settings()
+            self.assertEqual(self.win.ed_font_narration.text(), "C:/fonts/narr.ttf")
+            self.assertEqual(self.win.ed_font_sfx.text(), "C:/fonts/sfx.ttf")
+            self.assertEqual(self.win.cb_device.currentData(), "cpu")
+
+            # Verify .mtproj round-trip preserves font_map fields
+            proj = self.td / "fonts.mtproj"
+            self.win.project_path = str(proj)
+            self.assertTrue(self.win.save_project())
+            self.win.ed_font_narration.clear()
+            self.win.ed_font_sfx.clear()
+            self.win.open_project(str(proj))
+            self.assertEqual(self.win.ed_font_narration.text(), "C:/fonts/narr.ttf")
+            self.assertEqual(self.win.ed_font_sfx.text(), "C:/fonts/sfx.ttf")
+        finally:
+            models.set_device(orig_dev)
+
 
 class TestCLI(unittest.TestCase):
     def test_missing_input_exits_nonzero(self):
@@ -253,6 +288,21 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("--direction", r.stdout)
         self.assertIn("--skip-existing", r.stdout)
+        self.assertIn("--font-narration", r.stdout)
+        self.assertIn("--font-sfx", r.stdout)
+        self.assertIn("--device", r.stdout)
+
+        rr = subprocess.run(
+            [sys.executable, "cli.py", "render", "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(rr.returncode, 0)
+        self.assertIn("--font-narration", rr.stdout)
+        self.assertIn("--font-sfx", rr.stdout)
+        self.assertIn("--device", rr.stdout)
 
     def test_glossary_special_chars_and_skip_existing_and_apikey_abort(self):
         import cli
@@ -283,8 +333,11 @@ class TestCLI(unittest.TestCase):
                 sfx=False,
                 mode="auto",
                 font=None,
+                font_narration=None,
+                font_sfx=None,
                 detector="gemini",
                 lama=False,
+                device="auto",
                 direction="ltr",
                 workers=1,
                 skip_existing=True,

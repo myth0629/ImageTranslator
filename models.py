@@ -130,14 +130,58 @@ _sessions: dict[str, object] = {}
 _session_lock = threading.Lock()
 _run_locks: dict[str, threading.Lock] = {k: threading.Lock() for k in MODELS}
 _download_lock = threading.Lock()
+_device_mode: str = "auto"  # "auto" | "gpu" | "cpu"
 
 
-def _session(key: str):
+def get_device_mode() -> str:
+    return _device_mode
+
+
+def set_device(mode: str) -> None:
+    """로컬 AI 가속 장치 모드 변경 ('auto', 'gpu', 'cpu'). 바뀌면 세션을 재초기화한다."""
+    global _device_mode
+    norm = (mode or "auto").strip().lower()
+    if norm not in ("auto", "gpu", "cpu"):
+        norm = "auto"
     with _session_lock:
-        return _session_unlocked(key)
+        if _device_mode != norm:
+            _device_mode = norm
+            _sessions.clear()
 
 
-def _session_unlocked(key: str):
+def available_gpu_providers() -> list[str]:
+    if not onnx_ok():
+        return []
+    try:
+        import onnxruntime as ort
+
+        avail = ort.get_available_providers()
+    except Exception:
+        return []
+    return [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider") if p in avail]
+
+
+def active_device_label() -> str:
+    if _device_mode == "cpu":
+        return "CPU (수동 설정)"
+    gpu = available_gpu_providers()
+    if "CUDAExecutionProvider" in gpu:
+        return "GPU (CUDA)"
+    if "DmlExecutionProvider" in gpu:
+        return "GPU (DirectML)"
+    if "CoreMLExecutionProvider" in gpu:
+        return "GPU (CoreML)"
+    return "CPU (GPU 가속 미설치)"
+
+
+def _session(key: str, force_cpu: bool = False):
+    with _session_lock:
+        return _session_unlocked(key, force_cpu=force_cpu)
+
+
+def _session_unlocked(key: str, force_cpu: bool = False):
+    if force_cpu:
+        _sessions.pop(key, None)
     if key not in _sessions:
         if not onnx_ok():
             raise RuntimeError("onnxruntime 이 설치되어 있지 않습니다: pip install onnxruntime")
@@ -148,11 +192,42 @@ def _session_unlocked(key: str):
         so = ort.SessionOptions()
         so.intra_op_num_threads = max(1, (os.cpu_count() or 2))
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        providers = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider") if p in ort.get_available_providers()]
-        _sessions[key] = ort.InferenceSession(
-            str(model_path(key)), so, providers=providers + ["CPUExecutionProvider"]
-        )
+        if force_cpu or _device_mode == "cpu":
+            providers = ["CPUExecutionProvider"]
+        else:
+            gpu = available_gpu_providers()
+            providers = gpu + ["CPUExecutionProvider"]
+        if "DmlExecutionProvider" in providers:
+            so.enable_mem_pattern = False
+            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        try:
+            _sessions[key] = ort.InferenceSession(str(model_path(key)), so, providers=providers)
+        except Exception as e:
+            if providers == ["CPUExecutionProvider"]:
+                raise
+            print(f"{MODELS[key]['label']} GPU 초기화 실패, CPU로 대체: {e}")
+            so_cpu = ort.SessionOptions()
+            so_cpu.intra_op_num_threads = max(1, (os.cpu_count() or 2))
+            so_cpu.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            _sessions[key] = ort.InferenceSession(str(model_path(key)), so_cpu, providers=["CPUExecutionProvider"])
     return _sessions[key]
+
+
+def _run_with_fallback(key: str, feed: dict):
+    """GPU 추론 실패 시 CPU 세션으로 재초기화 후 1회 재시도한다."""
+    sess = _session(key)
+    try:
+        with _run_locks[key]:
+            return sess.run(None, feed)
+    except Exception as e:
+        active = list(sess.get_providers()) if hasattr(sess, "get_providers") else []
+        using_gpu = any(p != "CPUExecutionProvider" for p in active)
+        if not using_gpu:
+            raise
+        print(f"{MODELS[key]['label']} GPU 추론 실패, CPU로 재시도: {e}")
+        cpu_sess = _session(key, force_cpu=True)
+        with _run_locks[key]:
+            return cpu_sess.run(None, feed)
 
 
 # ---------------------------------------------------------------------------
@@ -276,8 +351,7 @@ def detect_text(image: Image.Image, conf: float = 0.3, mask_thr: float = 0.3):
     im = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA if r < 1 else cv2.INTER_LINEAR)
     im = cv2.copyMakeBorder(im, 0, S - nh, 0, S - nw, cv2.BORDER_CONSTANT, value=(0, 0, 0))
     x = np.ascontiguousarray(im.transpose(2, 0, 1)[None].astype(np.float32) / 255.0)
-    with _run_locks["detector"]:
-        blk, seg, _det = sess.run(None, {sess.get_inputs()[0].name: x})
+    blk, seg, _det = _run_with_fallback("detector", {sess.get_inputs()[0].name: x})
     return _postprocess(blk, seg, r, nw, nh, W, H, conf, mask_thr)
 
 
@@ -325,12 +399,15 @@ def lama_inpaint(img_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
         mm = cv2.resize(cm, (S, S), interpolation=cv2.INTER_NEAREST)
         x_img = im.transpose(2, 0, 1)[None].astype(np.float32) / 255.0
         x_msk = mm[None, None].astype(np.float32)
-        with _run_locks["lama"]:
-            res = sess.run(None, {img_in.name: x_img, msk_in.name: x_msk})[0][0]
+        res = _run_with_fallback("lama", {img_in.name: x_img, msk_in.name: x_msk})[0][0]
         if res.max() <= 1.5:  # 0~1 출력인 모델 대응
             res = res * 255.0
         res = np.clip(res.transpose(1, 2, 0), 0, 255).astype(np.uint8)
         res = cv2.cvtColor(cv2.resize(res, (cw, ch), interpolation=cv2.INTER_CUBIC), cv2.COLOR_RGB2BGR)
-        crop[apply > 0] = res[apply > 0]
+        alpha = cv2.GaussianBlur(apply.astype(np.float32), (5, 5), 0)
+        alpha = np.maximum(alpha, apply.astype(np.float32))
+        alpha = np.clip(alpha, 0.0, 1.0)[..., None]
+        blended = res.astype(np.float32) * alpha + crop.astype(np.float32) * (1.0 - alpha)
+        crop[:] = np.clip(blended, 0, 255).astype(np.uint8)
         remaining[cy1:cy2, cx1:cx2][apply > 0] = 0
     return out

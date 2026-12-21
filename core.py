@@ -66,6 +66,7 @@ class Region:
     kind: str = "bubble"
     glyph_size: int = 0  # 원문 글자 크기 추정치(px). 식자 최대 크기 결정에 사용
     warn: str = ""  # "box_too_big"(감지 박스가 비정상적으로 큼) / "erase_too_wide"(그림을 지울 위험) → 원본 유지
+    text_color: Optional[list[int]] = None  # 유채색 원문 글자색 [R, G, B] (흑백 대사는 None)
 
     @property
     def w(self) -> int:
@@ -769,13 +770,58 @@ def flag_suspicious(regions: list[Region], W: int, H: int) -> None:
             r.warn = "box_too_big"
 
 
+def _extract_text_color(
+    orig_bgr: np.ndarray, mask: np.ndarray, bg_bgr: Optional[np.ndarray]
+) -> Optional[list[int]]:
+    """원문 글자 마스크 내부에서 유채색 글자 대표색(RGB)을 추출한다. 무채색(흑백)이면 None."""
+    if not mask.any() or orig_bgr.size == 0:
+        return None
+    core = cv2.erode(mask, np.ones((3, 3), np.uint8), iterations=1)
+    if not core.any():
+        core = mask
+    fg = orig_bgr[core > 0]
+    if fg.size == 0:
+        return None
+    if bg_bgr is not None:
+        dist = np.abs(fg.astype(np.int16) - bg_bgr.astype(np.int16)).sum(axis=1)
+        fg_far = fg[dist >= 35]
+        if len(fg_far) >= 4:
+            fg = fg_far
+    med = np.median(fg, axis=0)
+    r, g, b = int(round(float(med[2]))), int(round(float(med[1]))), int(round(float(med[0])))
+    if max(r, g, b) - min(r, g, b) < 35:
+        return None
+    return [r, g, b]
+
+
+def _fit_gradient_fill(crop: np.ndarray, mask: np.ndarray) -> Optional[np.ndarray]:
+    """배경이 매끄러운 선형 그라데이션(말풍선/나레이션)이면 평면 근사로 글자 픽셀 값을 반환한다."""
+    bg_mask = mask == 0
+    if int(bg_mask.sum()) < max(24, int(0.25 * mask.size)):
+        return None
+    h, w = mask.shape
+    ys, xs = np.nonzero(bg_mask)
+    X = np.column_stack([xs / max(1, w), ys / max(1, h), np.ones(len(xs), dtype=np.float32)]).astype(np.float32)
+    y_vals = crop[bg_mask].astype(np.float32)
+    try:
+        coeffs, *_ = np.linalg.lstsq(X, y_vals, rcond=None)
+    except np.linalg.LinAlgError:
+        return None
+    err = np.abs(y_vals - X @ coeffs)
+    if float(np.percentile(err, 90)) >= 10.0 or float(err.std(axis=0).max()) >= 8.0:
+        return None
+    mys, mxs = np.nonzero(mask > 0)
+    Xm = np.column_stack([mxs / max(1, w), mys / max(1, h), np.ones(len(mxs), dtype=np.float32)]).astype(np.float32)
+    return np.clip(Xm @ coeffs, 0, 255).astype(np.uint8)
+
+
 def clean_text(
     img_bgr: np.ndarray,
     regions: list[Region],
     text_mask: Optional[np.ndarray] = None,
     use_lama: bool = False,
 ) -> np.ndarray:
-    """모든 영역의 원문을 지운 이미지를 반환. 각 Region의 glyph_size도 채운다.
+    """모든 영역의 원문을 지운 이미지를 반환. 각 Region의 glyph_size/text_color도 채운다.
 
     text_mask: 로컬 감지 모델이 만든 글자 픽셀 마스크(있으면 더 정확하게 지움)
     use_lama : 그림 위 글자를 LaMa로 복원 (모델 없으면 OpenCV로 대체)
@@ -805,10 +851,13 @@ def clean_text(
                 tm = cv2.dilate(tm, np.ones((3, 3), np.uint8), iterations=2)
                 m = cv2.bitwise_or(m, tm)
         if not m.any():
+            r.text_color = None
             continue
         crop = out[y1:y2, x1:x2]
         non_text = crop[m == 0]
         nt_gray = gray[y1:y2, x1:x2][m == 0]
+        bg_med = np.median(non_text, axis=0) if len(non_text) > 0 else None
+        r.text_color = _extract_text_color(crop, m, bg_med)
         # 말풍선/나레이션 배경 = 균일한 단색(흰/검은 말풍선, 컬러/파스텔 나레이션 박스 포함)
         if len(non_text) > 0:
             max_std = float(non_text.std(axis=0).max())
@@ -821,9 +870,14 @@ def clean_text(
             flat = False
         if flat:
             # 말풍선처럼 배경이 균일하면 배경색으로 바로 채움 (가장 깔끔)
-            color = np.median(non_text, axis=0).astype(np.uint8)
+            color = bg_med.astype(np.uint8)
             crop[m > 0] = color
             continue
+        if r.kind in ("bubble", "narration"):
+            grad_vals = _fit_gradient_fill(crop, m)
+            if grad_vals is not None:
+                crop[m > 0] = grad_vals
+                continue
 
         # 그림 위 글자(효과음 등): 그림을 글자로 착각해 넓게 지우는 사고 방지
         if tm is not None:
@@ -895,6 +949,15 @@ def find_korean_font(user_font: Optional[str] = None) -> str:
     raise FileNotFoundError("한글 폰트를 찾지 못했습니다. fonts 폴더에 .ttf/.otf 파일을 넣거나 --font 로 지정하세요.")
 
 
+def resolve_kind_font(kind: str, default_font: str, font_map: Optional[dict[str, str]] = None) -> str:
+    """종류(bubble/narration/sfx/sign)에 맞는 폰트 경로를 반환. 미지정이거나 없으면 기본 폰트 사용."""
+    if font_map:
+        p = (font_map.get(kind) or "").strip()
+        if p and os.path.exists(p):
+            return p
+    return default_font
+
+
 _font_local = threading.local()  # 폰트 객체는 스레드마다 따로 (동시 번역 시 안전)
 
 
@@ -911,34 +974,142 @@ def _font(path: str, size: int) -> ImageFont.FreeTypeFont:
 _NO_LINE_START = set("?!.,…~)」』】―-—♡♥")
 
 
-def _wrap(text: str, font: ImageFont.FreeTypeFont, max_w: int, allow_break: bool = True) -> Optional[list[str]]:
-    """어절 단위로 줄바꿈. 번역문의 \\n 은 그대로 존중.
-    allow_break=False 이면 어절이 한 줄에 안 들어갈 때 None 반환(→ 더 작은 글씨로 재시도)."""
-    lines: list[str] = []
-    for para in text.split("\n"):
-        words = para.split()
-        cur = ""
-        for word in words:
-            trial = word if not cur else cur + " " + word
-            if font.getlength(trial) <= max_w:
-                cur = trial
-                continue
+def _measurer(font: ImageFont.FreeTypeFont) -> Callable[[str], float]:
+    """같은 폰트로 같은 문자열 폭을 여러 번 재지 않도록 메모이즈한 getlength."""
+    memo: dict[str, float] = {}
+
+    def measure(s: str) -> float:
+        w = memo.get(s)
+        if w is None:
+            w = memo[s] = font.getlength(s)
+        return w
+
+    return measure
+
+
+def _tokenize_para(
+    para: str,
+    measure: Callable[[str], float],
+    max_w: float,
+    allow_break: bool,
+    char_split: bool = False,
+) -> Optional[list[tuple[str, bool]]]:
+    """문단을 (토큰 문자열, 앞 공백 여부) 목록으로 분해.
+
+    max_w 보다 긴 어절은 allow_break 일 때만 쪼갠다.
+    char_split=True 이면 글자 단위로 쪼개(줄 머리 금지 문자는 앞 글자에 붙임) 줄마다 폭이 다른
+    배치에서 DP가 각 줄 폭에 맞춰 끊을 위치를 고르게 한다."""
+    tokens: list[tuple[str, bool]] = []
+    for word in para.split():
+        if measure(word) <= max_w:
+            tokens.append((word, True))
+        elif not allow_break:
+            return None
+        elif char_split:
+            first = True
+            for ch in word:
+                if not first and ch in _NO_LINE_START:
+                    prev, sp = tokens[-1]
+                    tokens[-1] = (prev + ch, sp)
+                else:
+                    tokens.append((ch, first))
+                    first = False
+        else:
+            cur = ""
+            first = True
+            for ch in word:
+                if measure(cur + ch) <= max_w or not cur or ch in _NO_LINE_START:
+                    cur += ch
+                else:
+                    tokens.append((cur, first))
+                    first = False
+                    cur = ch
             if cur:
-                lines.append(cur)
-                cur = ""
-            if font.getlength(word) <= max_w:
-                cur = word
-            elif not allow_break:
-                return None
-            else:
-                for ch in word:
-                    if font.getlength(cur + ch) <= max_w or not cur or ch in _NO_LINE_START:
-                        cur += ch
+                tokens.append((cur, first))
+    return tokens
+
+
+def _segments(
+    tokens: list[tuple[str, bool]],
+    measure: Callable[[str], float],
+    limit: float,
+    must_new: Optional[list[bool]] = None,
+) -> list[list[tuple[int, str, float]]]:
+    """각 시작 토큰 i 에 대해 (끝 j, 줄 문자열, 폭) 후보를 폭이 limit 을 넘는 첫 후보까지 만든다.
+    문자열은 이어 붙여 만들고 폭은 한 번만 잰다 (DP가 줄마다 다시 재지 않도록)."""
+    M = len(tokens)
+    out: list[list[tuple[int, str, float]]] = []
+    for i in range(M):
+        segs: list[tuple[int, str, float]] = []
+        s = tokens[i][0]
+        for j in range(i + 1, M + 1):
+            if j > i + 1:
+                if must_new is not None and must_new[j - 1]:
+                    break
+                tok, sp = tokens[j - 1]
+                s = s + (" " if sp else "") + tok
+            w = measure(s)
+            segs.append((j, s, w))
+            if w > limit:
+                break
+        out.append(segs)
+    return out
+
+
+def _wrap(
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_w: float,
+    allow_break: bool = True,
+    measure: Optional[Callable[[str], float]] = None,
+) -> Optional[list[str]]:
+    """균형(DP) 줄바꿈: 최소 줄 수를 유지하면서 줄 길이 편차와 1~2글자 고아 줄을 최소화.
+    번역문의 \\n 은 그대로 존중. allow_break=False 이면 어절이 안 들어갈 때 None 반환."""
+    measure = measure or _measurer(font)
+    lines: list[str] = []
+    denom = max(1.0, float(max_w))
+    for para in text.split("\n"):
+        tokens = _tokenize_para(para, measure, max_w, allow_break)
+        if tokens is None:
+            return None
+        if not tokens:
+            continue
+        M = len(tokens)
+        segs = _segments(tokens, measure, max_w)
+        dp: list[tuple[int, float] | None] = [None] * (M + 1)
+        nxt = [0] * (M + 1)
+        line_of: list[str] = [""] * (M + 1)
+        dp[M] = (0, 0.0)
+        for i in range(M - 1, -1, -1):
+            best_key = None
+            best_j = i + 1
+            best_s = tokens[i][0]
+            for j, s, w in segs[i]:
+                if w > max_w:
+                    if j == i + 1 and allow_break:
+                        slack = 0.0
                     else:
-                        lines.append(cur)
-                        cur = ch
-        if cur:
-            lines.append(cur)
+                        break
+                else:
+                    slack = max(0.0, (max_w - w) / denom)
+                sub = dp[j]
+                if sub is None:
+                    continue
+                orphan = 0.25 if (j == M and i > 0 and len(s) <= 2) else 0.0
+                cand = (sub[0] + 1, sub[1] + slack * slack + orphan)
+                if best_key is None or cand < best_key:
+                    best_key = cand
+                    best_j = j
+                    best_s = s
+            dp[i] = best_key
+            nxt[i] = best_j
+            line_of[i] = best_s
+        if dp[0] is None:
+            return None
+        idx = 0
+        while idx < M:
+            lines.append(line_of[idx])
+            idx = nxt[idx]
     return lines or [""]
 
 
@@ -949,8 +1120,8 @@ def _stroke_width(size: int, bg: float, kind: str) -> int:
 def _fit(
     text: str,
     font_path: str,
-    box_w: int,
-    box_h: int,
+    box_w: float,
+    box_h: float,
     max_size: int,
     min_size: int = 10,
     stroke_fn: Optional[Callable[[int], int]] = None,
@@ -964,7 +1135,7 @@ def _fit(
             size = (lo + hi) // 2
             f = _font(font_path, size)
             sw = stroke_fn(size) if stroke_fn else 0
-            eff_w = max(1, box_w - 2 * sw)
+            eff_w = max(1.0, box_w - 2 * sw)
             lh = max(int(size * 1.18), size + 2 * sw)
             lines = _wrap(text, f, eff_w, allow_break)
             ok = False
@@ -981,8 +1152,26 @@ def _fit(
     if best is None:  # 최소 크기로도 안 들어가면 그냥 최소 크기로 그림
         f = _font(font_path, min_size)
         sw = stroke_fn(min_size) if stroke_fn else 0
-        best = (min_size, _wrap(text, f, max(1, box_w - 2 * sw), True))
+        best = (min_size, _wrap(text, f, max(1.0, box_w - 2 * sw), True))
     return best
+
+
+def _fit_with_scale(
+    text: str,
+    font_path: str,
+    box_w: float,
+    box_h: float,
+    max_size: int,
+    min_size: int = 10,
+    stroke_fn: Optional[Callable[[int], int]] = None,
+) -> tuple[int, list[str], float]:
+    """일반 폭(1.0)으로 배치 후, 글자가 작아지면 미세 장평 압축(0.88)을 시도한다."""
+    size, lines = _fit(text, font_path, box_w, box_h, max_size, min_size, stroke_fn)
+    if size < int(0.82 * max_size):
+        c_size, c_lines = _fit(text, font_path, box_w / 0.88, box_h, max_size, min_size, stroke_fn)
+        if c_size >= size + 2:
+            return c_size, c_lines, 0.88
+    return size, lines, 1.0
 
 
 def _bubble_area(clean_gray: np.ndarray, r: Region) -> tuple[int, int, int, int]:
@@ -1122,62 +1311,119 @@ def _span(inner: np.ndarray, top: float, lh: int, cx: float):
     return (starts[j] + ends[j]) / 2, int(ends[j] - starts[j])
 
 
-def _wrap_var(text: str, font, widths: list[int], allow_break: bool) -> Optional[list[str]]:
-    """줄마다 폭이 다른 줄바꿈 (타원이면 가운데 줄이 길게)"""
-    lines: list[str] = []
+def _wrap_var_once(
+    text: str,
+    measure: Callable[[str], float],
+    widths: list[float],
+    allow_break: bool,
+    split_limit: float,
+) -> Optional[list[str]]:
+    max_any = max(widths)
+    tokens: list[tuple[str, bool]] = []
+    must_new: list[bool] = []
+    for p_idx, para in enumerate(text.split("\n")):
+        ptoks = _tokenize_para(para, measure, split_limit, allow_break, char_split=True)
+        if ptoks is None:
+            return None
+        for t_idx, tok in enumerate(ptoks):
+            tokens.append(tok)
+            must_new.append(p_idx > 0 and t_idx == 0)
+    if not tokens:
+        return [""]
 
-    def width() -> int:
-        return widths[len(lines)] if len(lines) < len(widths) else 0
+    M = len(tokens)
+    L = len(widths)
+    # 줄 후보(시작 i → 끝 j)의 문자열/폭은 줄 번호와 무관하므로 한 번만 계산해 모든 줄에서 재사용
+    segs = _segments(tokens, measure, max_any * 1.04, must_new)
+    dp: dict[tuple[int, int], tuple[int, float]] = {}
+    nxt: dict[tuple[int, int], tuple[int, str]] = {}
+    for li in range(L + 1):
+        dp[(li, M)] = (0, 0.0)
 
-    for para in text.split("\n"):
-        cur = ""
-        for word in para.split():
-            trial = word if not cur else cur + " " + word
-            if width() > 0 and font.getlength(trial) <= width():
-                cur = trial
-                continue
-            if cur:
-                lines.append(cur)
-                cur = ""
-            if width() <= 0:
-                return None
-            if font.getlength(word) <= width():
-                cur = word
-            elif not allow_break:
-                return None
-            else:
-                for ch in word:
-                    if width() <= 0:
-                        return None
-                    if font.getlength(cur + ch) <= width() or not cur or ch in _NO_LINE_START:
-                        cur += ch
-                    else:
-                        lines.append(cur)
-                        cur = ch
-        if cur:
-            lines.append(cur)
-    if not lines or len(lines) > len(widths):
+    for li in range(L - 1, -1, -1):
+        w_lim = widths[li]
+        if w_lim <= 0:
+            continue
+        denom = max(1.0, float(w_lim))
+        hard = w_lim * 1.04
+        for i in range(M - 1, -1, -1):
+            best_key = None
+            best = None
+            for j, s, w in segs[i]:
+                if w > hard:
+                    break
+                sub = dp.get((li + 1, j))
+                if sub is None:
+                    continue
+                slack = max(0.0, (w_lim - w) / denom)
+                orphan = 0.25 if (j == M and i > 0 and len(s) <= 2) else 0.0
+                cand = (sub[0] + 1, sub[1] + slack * slack + orphan)
+                if best_key is None or cand < best_key:
+                    best_key = cand
+                    best = (j, s)
+            if best_key is not None:
+                dp[(li, i)] = best_key
+                nxt[(li, i)] = best
+
+    if (0, 0) not in dp:
         return None
-    if any(font.getlength(l) > widths[i] * 1.04 for i, l in enumerate(lines)):
+    lines: list[str] = []
+    li, i = 0, 0
+    while i < M and li < L:
+        j, s = nxt[(li, i)]
+        lines.append(s)
+        i = j
+        li += 1
+    if i < M:
         return None
     return lines
 
 
-def _layout_shape(text, font, inner, cx, cy, lh, allow_break, stroke_w: int = 0):
+def _wrap_var(
+    text: str,
+    font,
+    widths: list[float],
+    allow_break: bool,
+    measure: Optional[Callable[[str], float]] = None,
+) -> Optional[list[str]]:
+    """줄마다 폭이 다른 균형(DP) 줄바꿈 (타원이면 가운데 줄이 길고 균형 있게 배치).
+
+    가장 넓은 줄에도 안 들어가는 긴 어절은 글자 단위로 쪼개, 좁은 줄(타원 위/아래)에서도
+    각 줄 폭에 맞춰 끊을 수 있게 한다. 실패 시 가장 좁은 줄 기준으로 1회 재시도한다."""
+    if not widths:
+        return None
+    max_any = max(widths)
+    if max_any <= 0:
+        return None
+    measure = measure or _measurer(font)
+    res = _wrap_var_once(text, measure, widths, allow_break, split_limit=max_any)
+    if res is None and allow_break:
+        min_pos = min((w for w in widths if w > 0), default=0.0)
+        if 0 < min_pos < max_any:
+            res = _wrap_var_once(text, measure, widths, allow_break, split_limit=min_pos)
+    return res
+
+
+def _layout_shape(text, font, inner, cx, cy, lh, allow_break, stroke_w: int = 0, scale_x: float = 1.0):
     max_n = max(1, inner.shape[0] // lh)
+    measure = _measurer(font)  # 줄 수(n)를 바꿔 가며 시도해도 같은 문자열 폭은 한 번만 잰다
     for n in range(1, max_n + 1):
         top = cy - n * lh / 2
         spans = [_span(inner, top + i * lh, lh, cx) for i in range(n)]
         if any(sp is None for sp in spans):
             continue
-        lines = _wrap_var(text, font, [max(1, sp[1] - 2 * stroke_w) for sp in spans], allow_break)
+        eff_widths = [max(1.0, (sp[1] - 2 * stroke_w) / scale_x) for sp in spans]
+        lines = _wrap_var(text, font, eff_widths, allow_break, measure=measure)
         if lines is None:
             continue
         if len(lines) < n:  # 줄이 덜 필요하면 다시 가운데 정렬
             m = len(lines)
             top2 = cy - m * lh / 2
             sp2 = [_span(inner, top2 + i * lh, lh, cx) for i in range(m)]
-            if all(sp is not None and font.getlength(l) + 2 * stroke_w <= sp[1] * 1.04 for sp, l in zip(sp2, lines)):
+            if all(
+                sp is not None and (measure(l) + 2 * stroke_w) * scale_x <= sp[1] * 1.04
+                for sp, l in zip(sp2, lines)
+            ):
                 top, spans = top2, sp2
         return [(l, spans[i][0], top + i * lh + lh / 2) for i, l in enumerate(lines)]
     return None
@@ -1190,6 +1436,7 @@ def _fit_shape(
     max_size: int,
     min_size: int = 10,
     stroke_fn: Optional[Callable[[int], int]] = None,
+    scale_x: float = 1.0,
 ):
     ys, xs = np.nonzero(inner)
     if len(xs) == 0:
@@ -1203,7 +1450,7 @@ def _fit_shape(
             f = _font(font_path, size)
             sw = stroke_fn(size) if stroke_fn else 0
             lh = max(int(size * 1.18), size + 2 * sw)
-            placed = _layout_shape(text, f, inner, cx, cy, lh, allow_break, stroke_w=sw)
+            placed = _layout_shape(text, f, inner, cx, cy, lh, allow_break, stroke_w=sw, scale_x=scale_x)
             if placed:
                 best = (size, placed)
                 lo = size + 1
@@ -1214,41 +1461,177 @@ def _fit_shape(
     return None
 
 
-def typeset(clean_bgr: np.ndarray, regions: list[Region], font_path: str) -> Image.Image:
+def _fit_shape_with_scale(
+    text: str,
+    font_path: str,
+    inner: np.ndarray,
+    max_size: int,
+    min_size: int = 10,
+    stroke_fn: Optional[Callable[[int], int]] = None,
+):
+    normal = _fit_shape(text, font_path, inner, max_size, min_size, stroke_fn, scale_x=1.0)
+    if normal is None or normal[0] < int(0.82 * max_size):
+        comp = _fit_shape(text, font_path, inner, max_size, min_size, stroke_fn, scale_x=0.88)
+        if comp is not None and (normal is None or comp[0] >= normal[0] + 2):
+            return comp[0], comp[1], 0.88
+    if normal is None:
+        return None
+    return normal[0], normal[1], 1.0
+
+
+def _draw_styled_text(
+    pil: Image.Image,
+    cx: float,
+    cy: float,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    fill: tuple[int, int, int],
+    stroke: tuple[int, int, int],
+    stroke_w: int,
+    kind: str,
+    scale_x: float = 1.0,
+) -> None:
+    """텍스트 그리기. 효과음/간판은 이중 외곽선 + 드롭 섀도우, scale_x < 1.0은 장평 압축 적용."""
+    if not text:
+        return
+    is_styled = kind in ("sfx", "sign")
+    if not is_styled and scale_x >= 0.999:
+        ImageDraw.Draw(pil).text(
+            (cx, cy), text, font=font, fill=fill, anchor="mm", stroke_width=stroke_w, stroke_fill=stroke
+        )
+        return
+
+    outer_w = stroke_w + max(1, font.size // 14) if is_styled else stroke_w
+    sh_off = max(2, font.size // 12) if is_styled else 0
+    bbox = font.getbbox(text, anchor="mm", stroke_width=outer_w)
+    pad = outer_w + sh_off + 4
+    pw = max(1, int(bbox[2] - bbox[0]) + 2 * pad)
+    ph = max(1, int(bbox[3] - bbox[1]) + 2 * pad)
+    patch = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+    pd = ImageDraw.Draw(patch)
+    pcx, pcy = pw / 2 - (bbox[0] + bbox[2]) / 2, ph / 2 - (bbox[1] + bbox[3]) / 2
+
+    if is_styled:
+        outer_col = (0, 0, 0, 255) if sum(stroke[:3]) > 380 else (255, 255, 255, 255)
+        pd.text(
+            (pcx + sh_off, pcy + sh_off),
+            text,
+            font=font,
+            fill=(0, 0, 0, 120),
+            anchor="mm",
+            stroke_width=outer_w,
+            stroke_fill=(0, 0, 0, 120),
+        )
+        pd.text(
+            (pcx, pcy),
+            text,
+            font=font,
+            fill=outer_col,
+            anchor="mm",
+            stroke_width=outer_w,
+            stroke_fill=outer_col,
+        )
+
+    pd.text(
+        (pcx, pcy),
+        text,
+        font=font,
+        fill=(fill[0], fill[1], fill[2], 255),
+        anchor="mm",
+        stroke_width=stroke_w,
+        stroke_fill=(stroke[0], stroke[1], stroke[2], 255),
+    )
+
+    if scale_x < 0.999:
+        new_w = max(1, int(round(patch.width * scale_x)))
+        patch = patch.resize((new_w, patch.height), Image.Resampling.LANCZOS)
+
+    px = int(round(cx - patch.width / 2))
+    py = int(round(cy - patch.height / 2))
+    pil.paste(patch, (px, py), patch)
+
+
+def _pick_colors(r: Region, bg: float) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """원문 유채색이 있으면 유지하고 대비되는 테두리색 선택, 아니면 배경 밝기 기준 흑/백."""
+    if r.text_color and len(r.text_color) == 3:
+        rc, gc, bc = (max(0, min(255, int(c))) for c in r.text_color)
+        if max(rc, gc, bc) - min(rc, gc, bc) >= 35:
+            lum = 0.299 * rc + 0.587 * gc + 0.114 * bc
+            stroke = (255, 255, 255) if lum < 140 else (0, 0, 0)
+            return (rc, gc, bc), stroke
+    return ((255, 255, 255), (0, 0, 0)) if bg < 110 else ((0, 0, 0), (255, 255, 255))
+
+
+def typeset(
+    clean_bgr: np.ndarray,
+    regions: list[Region],
+    font_path: str,
+    font_map: Optional[dict[str, str]] = None,
+    lobe_cache: Optional[dict] = None,
+) -> Image.Image:
     clean_gray = cv2.cvtColor(clean_bgr, cv2.COLOR_BGR2GRAY)
     pil = Image.fromarray(cv2.cvtColor(clean_bgr, cv2.COLOR_BGR2RGB))
-    draw = ImageDraw.Draw(pil)
     W = pil.width
 
-    for r in regions:
+    dlg_sizes = [
+        r.glyph_size
+        for r in regions
+        if not r.warn and r.kind in ("bubble", "narration") and r.glyph_size > 0
+    ]
+    page_base = float(np.median(dlg_sizes)) if len(dlg_sizes) >= 2 else 0.0
+
+    for idx, r in enumerate(regions):
         if r.warn:
             continue  # 원문을 지우지 않은 경고 항목(box_too_big/art_text/erase_too_wide)은 원본 그대로 유지
         if not r.translation.strip():
             continue  # 번역문이 비어 있으면 원문만 지우고 아무것도 쓰지 않음
 
+        r_font = resolve_kind_font(r.kind, font_path, font_map)
         mult = 1.25 if r.kind == "bubble" else 1.0
-        base_cap = r.glyph_size * mult if r.glyph_size else W / 22
+        if r.kind in ("bubble", "narration") and page_base > 0:
+            if r.glyph_size == 0:
+                base_cap = page_base * mult
+            elif r.glyph_size <= 1.3 * page_base:
+                base_cap = min(max(r.glyph_size, page_base * 0.85), page_base * 1.15) * mult
+            else:
+                base_cap = r.glyph_size * mult
+            if len(r.translation.strip()) <= 4 and r.glyph_size <= 1.3 * page_base:
+                base_cap = min(base_cap, page_base * 1.15)
+        else:
+            base_cap = r.glyph_size * mult if r.glyph_size else W / 22
         cap = int(min(base_cap, W / 14))
 
-        # 1순위: 말풍선 실제 모양에 맞춰 줄마다 폭을 다르게 배치
-        others = [(o.x1, o.y1, o.x2, o.y2) for o in regions if o is not r]
-        lobe = _bubble_lobe(clean_gray, r, others)
-        if lobe is not None:
-            lmask, ox, oy, dmax = lobe
-            margin = max(2, int(0.12 * dmax))
-            inner = cv2.erode(lmask, np.ones((2 * margin + 1, 2 * margin + 1), np.uint8))
-            region = clean_gray[oy : oy + lmask.shape[0], ox : ox + lmask.shape[1]][lmask > 0]
-            bg = float(np.median(region)) if region.size else 255
+        # 1순위: 말풍선 실제 모양에 맞춰 줄마다 폭을 다르게 배치 (lobe 캐시 활용)
+        if lobe_cache is not None and idx in lobe_cache:
+            cached_lobe = lobe_cache[idx]
+        else:
+            others = [(o.x1, o.y1, o.x2, o.y2) for o in regions if o is not r]
+            lobe = _bubble_lobe(clean_gray, r, others)
+            if lobe is not None:
+                lmask, ox, oy, dmax = lobe
+                margin = max(2, int(0.12 * dmax))
+                inner = cv2.erode(lmask, np.ones((2 * margin + 1, 2 * margin + 1), np.uint8))
+                region = clean_gray[oy : oy + lmask.shape[0], ox : ox + lmask.shape[1]][lmask > 0]
+                bg = float(np.median(region)) if region.size else 255
+                cached_lobe = (inner, ox, oy, bg)
+            else:
+                cached_lobe = None
+            if lobe_cache is not None:
+                lobe_cache[idx] = cached_lobe
+
+        if cached_lobe is not None:
+            inner, ox, oy, bg = cached_lobe
             stroke_fn = lambda s, b=bg, k=r.kind: _stroke_width(s, b, k)
-            shaped = _fit_shape(r.translation, font_path, inner, max_size=max(cap, 12), stroke_fn=stroke_fn)
+            shaped = _fit_shape_with_scale(
+                r.translation, r_font, inner, max_size=max(cap, 12), stroke_fn=stroke_fn
+            )
             if shaped:
-                size, placed = shaped
-                f = _font(font_path, size)
-                fill, stroke = ((255, 255, 255), (0, 0, 0)) if bg < 110 else ((0, 0, 0), (255, 255, 255))
+                size, placed, scale_x = shaped
+                f = _font(r_font, size)
+                fill, stroke = _pick_colors(r, bg)
                 stroke_w = _stroke_width(size, bg, r.kind)
                 for line, lx, ly in placed:
-                    draw.text((ox + lx, oy + ly), line, font=f, fill=fill, anchor="mm",
-                              stroke_width=stroke_w, stroke_fill=stroke)
+                    _draw_styled_text(pil, ox + lx, oy + ly, line, f, fill, stroke, stroke_w, r.kind, scale_x)
                 continue
 
         # 2순위(그림 위 글자·모양 인식 실패): 사각형 안에 배치
@@ -1264,12 +1647,14 @@ def typeset(clean_bgr: np.ndarray, regions: list[Region], font_path: str) -> Ima
         else:
             cap = int(min(cap, bh))
 
-        # 배경이 어두우면 흰 글씨 + 검은 테두리, 밝으면 검은 글씨 + 흰 테두리
+        # 배경 밝기 및 원문 색 기반 글씨/테두리 색
         bg = float(np.median(clean_gray[y1:y2, x1:x2])) if (y2 > y1 and x2 > x1) else 255
         stroke_fn = lambda s, b=bg, k=r.kind: _stroke_width(s, b, k)
-        size, lines = _fit(r.translation, font_path, bw, bh, max_size=max(cap, 12), stroke_fn=stroke_fn)
-        f = _font(font_path, size)
-        fill, stroke = ((255, 255, 255), (0, 0, 0)) if bg < 110 else ((0, 0, 0), (255, 255, 255))
+        size, lines, scale_x = _fit_with_scale(
+            r.translation, r_font, bw, bh, max_size=max(cap, 12), stroke_fn=stroke_fn
+        )
+        f = _font(r_font, size)
+        fill, stroke = _pick_colors(r, bg)
         stroke_w = _stroke_width(size, bg, r.kind)
 
         line_h = max(int(size * 1.18), size + 2 * stroke_w)
@@ -1277,14 +1662,8 @@ def typeset(clean_bgr: np.ndarray, regions: list[Region], font_path: str) -> Ima
         cy = y1 + pad + (bh - total_h) / 2
         cx = (x1 + x2) / 2
         for i, line in enumerate(lines):
-            draw.text(
-                (cx, cy + i * line_h + line_h / 2),
-                line,
-                font=f,
-                fill=fill,
-                anchor="mm",
-                stroke_width=stroke_w,
-                stroke_fill=stroke,
+            _draw_styled_text(
+                pil, cx, cy + i * line_h + line_h / 2, line, f, fill, stroke, stroke_w, r.kind, scale_x
             )
     return pil
 
@@ -1301,11 +1680,12 @@ def render(
     text_mask: Optional[np.ndarray] = None,
     use_lama: bool = False,
     cache: Optional[dict] = None,
+    font_map: Optional[dict[str, str]] = None,
 ) -> Image.Image:
     """원본 이미지 + Region 목록 → 번역 완료 이미지. (번역만 고쳐서 다시 그릴 때도 이것만 호출)
 
-    cache: 같은 dict를 계속 넘기면, 박스 위치/종류가 그대로일 때 지우기 단계를 건너뛴다
-           (번역문만 고칠 때 LaMa를 다시 돌리지 않음)"""
+    cache: 같은 dict를 계속 넘기면, 박스 위치/종류가 그대로일 때 지우기 단계와 lobe 계산을 건너뛴다
+           (번역문만 고칠 때 LaMa와 floodFill을 다시 돌리지 않음)"""
     font_path = find_korean_font(font_path)
     key = (
         tuple((r.x1, r.y1, r.x2, r.y2, r.kind, r.warn == "box_too_big") for r in regions),
@@ -1314,20 +1694,27 @@ def render(
     )
     if cache is not None and cache.get("key") == key:
         cleaned = cache["clean"]
-        for r, g, w in zip(regions, cache["glyphs"], cache.get("warns", [r.warn for r in regions])):
+        colors = cache.get("colors", [r.text_color for r in regions])
+        for r, g, w, col in zip(regions, cache["glyphs"], cache.get("warns", [r.warn for r in regions]), colors):
             r.glyph_size = g
             r.warn = w
+            r.text_color = list(col) if col is not None else None
+        lobe_cache = cache.setdefault("lobes", {})
     else:
         bgr = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
         cleaned = clean_text(bgr, regions, text_mask, use_lama)
+        lobe_cache = {}
         if cache is not None:
+            cache.clear()
             cache.update(
                 key=key,
                 clean=cleaned,
                 glyphs=[r.glyph_size for r in regions],
                 warns=[r.warn for r in regions],
+                colors=[list(r.text_color) if r.text_color is not None else None for r in regions],
+                lobes=lobe_cache,
             )
-    return typeset(cleaned, regions, font_path)
+    return typeset(cleaned, regions, font_path, font_map=font_map, lobe_cache=lobe_cache)
 
 
 def translate_image(
@@ -1348,6 +1735,7 @@ def translate_image(
     local_mask: bool = True,
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
+    font_map: Optional[dict[str, str]] = None,
 ) -> tuple[Image.Image, list[Region]]:
     """mode: "auto" = 페이지 전송, 차단되면 텍스트만 / "page" = 페이지만 / "text" = 텍스트만
     detector: "gemini" = Gemini가 위치까지 찾음 / "local" = 로컬 감지 모델로 위치를 찾고 Gemini는 번역만
@@ -1449,7 +1837,7 @@ def translate_image(
     log(f"  텍스트 {len(regions)}개 감지")
     if mask_out is not None and full_mask is not None:
         mask_out.append(full_mask)
-    return render(image, regions, font_path, full_mask, use_lama, render_cache), regions
+    return render(image, regions, font_path, full_mask, use_lama, render_cache, font_map=font_map), regions
 
 
 def draw_debug(image: Image.Image, regions: list[Region]) -> Image.Image:

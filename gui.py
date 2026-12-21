@@ -622,6 +622,7 @@ class TranslateWorker(QThread):
                 render_cache=cache,
                 stop_event=self._stop_event,
                 rtl=self.opts.get("rtl", True),
+                font_map=self.opts.get("font_map"),
             )
             with self._lock:
                 self.fresh[idx] = regions
@@ -958,6 +959,15 @@ class MainWindow(QMainWindow):
         self.chk_lama.setToolTip("효과음·그림 위 글자를 지운 자리를 AI로 자연스럽게 복원 (말풍선은 원래대로 배경색 채움)")
         self.chk_lama.toggled.connect(self.on_lama_toggled)
         form.addRow("", self.chk_lama)
+        self.cb_device = QComboBox()
+        self.cb_device.addItem(f"자동 ({models.active_device_label()})", "auto")
+        self.cb_device.addItem("CPU만 사용", "cpu")
+        self.cb_device.setToolTip(
+            "로컬 감지 모델과 LaMa에 사용할 가속 장치.\n"
+            "DirectML(Windows GPU) 또는 CUDA가 설치되어 있으면 자동 가속하며, 오류 시 CPU로 자동 대체합니다."
+        )
+        self.cb_device.activated.connect(self.on_device_changed)
+        form.addRow("가속 장치", self.cb_device)
         self.sp_workers = QSpinBox()
         self.sp_workers.setRange(1, 6)
         self.sp_workers.setValue(2)
@@ -973,10 +983,32 @@ class MainWindow(QMainWindow):
         self.ed_font.editingFinished.connect(self._on_font_edited)
         btn_font = QPushButton("찾기")
         btn_font.setFixedWidth(48)
-        btn_font.clicked.connect(self.pick_font)
+        btn_font.clicked.connect(lambda: self._pick_font_into(self.ed_font))
         font_row.addWidget(self.ed_font)
         font_row.addWidget(btn_font)
-        form.addRow("폰트", font_row)
+        form.addRow("대사 폰트", font_row)
+
+        fn_row = QHBoxLayout()
+        self.ed_font_narration = QLineEdit()
+        self.ed_font_narration.setPlaceholderText("비우면 대사 폰트 사용")
+        self.ed_font_narration.editingFinished.connect(self._on_font_edited)
+        btn_fn = QPushButton("찾기")
+        btn_fn.setFixedWidth(48)
+        btn_fn.clicked.connect(lambda: self._pick_font_into(self.ed_font_narration))
+        fn_row.addWidget(self.ed_font_narration)
+        fn_row.addWidget(btn_fn)
+        form.addRow("나레이션 폰트", fn_row)
+
+        fs_row = QHBoxLayout()
+        self.ed_font_sfx = QLineEdit()
+        self.ed_font_sfx.setPlaceholderText("비우면 대사 폰트 사용")
+        self.ed_font_sfx.editingFinished.connect(self._on_font_edited)
+        btn_fs = QPushButton("찾기")
+        btn_fs.setFixedWidth(48)
+        btn_fs.clicked.connect(lambda: self._pick_font_into(self.ed_font_sfx))
+        fs_row.addWidget(self.ed_font_sfx)
+        fs_row.addWidget(btn_fs)
+        form.addRow("효과음 폰트", fs_row)
         self.chk_sfx = QCheckBox("효과음(그림 위 글자)도 번역")
         form.addRow("", self.chk_sfx)
         self.chk_context = QCheckBox("앞 페이지 대사를 문맥으로 함께 보내기")
@@ -1086,6 +1118,11 @@ class MainWindow(QMainWindow):
         self.cb_dir.setCurrentIndex(max(0, self.cb_dir.findData(s.value("direction", "rtl"))))
         self.ed_glossary.setPlainText(s.value("glossary", ""))
         self.ed_font.setText(s.value("font", ""))
+        self.ed_font_narration.setText(s.value("font_narration", ""))
+        self.ed_font_sfx.setText(s.value("font_sfx", ""))
+        dev = s.value("device", "auto")
+        models.set_device(dev)
+        self.cb_device.setCurrentIndex(max(0, self.cb_device.findData(dev)))
         self.chk_sfx.setChecked(s.value("sfx", False, type=bool))
         self.chk_context.setChecked(s.value("use_context", True, type=bool))
         self.chk_names.setChecked(s.value("collect_names", True, type=bool))
@@ -1111,6 +1148,9 @@ class MainWindow(QMainWindow):
         s.setValue("direction", self.cb_dir.currentData())
         s.setValue("glossary", self.ed_glossary.toPlainText())
         s.setValue("font", self.ed_font.text())
+        s.setValue("font_narration", self.ed_font_narration.text())
+        s.setValue("font_sfx", self.ed_font_sfx.text())
+        s.setValue("device", self.cb_device.currentData() or "auto")
         s.setValue("sfx", self.chk_sfx.isChecked())
         s.setValue("use_context", self.chk_context.isChecked())
         s.setValue("collect_names", self.chk_names.isChecked())
@@ -1180,6 +1220,8 @@ class MainWindow(QMainWindow):
             "settings": {
                 "direction": self.cb_dir.currentData() or "rtl",
                 "font": self.ed_font.text(),
+                "font_narration": self.ed_font_narration.text(),
+                "font_sfx": self.ed_font_sfx.text(),
                 "sfx": self.chk_sfx.isChecked(),
                 "mode": self.cb_mode.currentData() or "auto",
                 "detector": self.cb_detector.currentData() or "gemini",
@@ -1266,6 +1308,10 @@ class MainWindow(QMainWindow):
                     self.cb_dir.setCurrentIndex(idx)
             if "font" in ps:
                 self.ed_font.setText(str(ps["font"]))
+            if "font_narration" in ps:
+                self.ed_font_narration.setText(str(ps["font_narration"]))
+            if "font_sfx" in ps:
+                self.ed_font_sfx.setText(str(ps["font_sfx"]))
             if "sfx" in ps:
                 self.chk_sfx.setChecked(bool(ps["sfx"]))
             if "mode" in ps:
@@ -1488,6 +1534,16 @@ class MainWindow(QMainWindow):
         return self.pages[self.current] if 0 <= self.current < len(self.pages) else None
 
     # ===== 미리보기 ==========================================================
+    def _font_map(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        fn = self.ed_font_narration.text().strip()
+        fs = self.ed_font_sfx.text().strip()
+        if fn:
+            out["narration"] = fn
+        if fs:
+            out["sfx"] = fs
+        return out
+
     def _ensure_result(self, page: Page) -> Image.Image | None:
         if page.result is None and page.has_output:
             try:
@@ -1498,6 +1554,7 @@ class MainWindow(QMainWindow):
                     page.text_mask,
                     self.chk_lama.isChecked(),
                     page.cache,
+                    font_map=self._font_map() or None,
                 )
             except Exception as e:
                 self.statusBar().showMessage(f"그리기 실패: {e}")
@@ -1859,6 +1916,7 @@ class MainWindow(QMainWindow):
             "use_context": self.chk_context.isChecked(),
             "sfx": self.chk_sfx.isChecked(),
             "font": self.ed_font.text().strip(),
+            "font_map": self._font_map() or None,
             "mode": self.cb_mode.currentData() or "auto",
             "rtl": self.cb_dir.currentData() != "ltr",
             "detector": self.cb_detector.currentData() or "gemini",
@@ -1939,6 +1997,12 @@ class MainWindow(QMainWindow):
         if self.cb_detector.currentData() == "local" and not models.is_available("detector"):
             if not self.download_models(["detector"]):
                 self.cb_detector.setCurrentIndex(self.cb_detector.findData("gemini"))
+
+    def on_device_changed(self, *_):
+        dev = self.cb_device.currentData() or "auto"
+        models.set_device(dev)
+        self.cb_device.setItemText(0, f"자동 ({models.active_device_label() if dev == 'auto' else 'GPU 우선'})")
+        self.statusBar().showMessage(f"가속 장치 변경: {models.active_device_label()}", 4000)
 
     def on_lama_toggled(self, on: bool):
         if on and not models.is_available("lama"):
@@ -2030,11 +2094,14 @@ class MainWindow(QMainWindow):
             p.result = None
         self.refresh_view(keep_view=True)
 
-    def pick_font(self):
+    def _pick_font_into(self, edit: QLineEdit):
         f, _ = QFileDialog.getOpenFileName(self, "한글 폰트 선택", "", "폰트 (*.ttf *.otf *.ttc)")
         if f:
-            self.ed_font.setText(f)
+            edit.setText(f)
             self._on_font_edited()
+
+    def pick_font(self):
+        self._pick_font_into(self.ed_font)
 
     # ===== 업데이트 / 정보 ====================================================
     def check_updates(self, manual: bool = True):

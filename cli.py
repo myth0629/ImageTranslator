@@ -59,9 +59,11 @@ def cmd_translate(args):
         glossary = g.read_text(encoding="utf-8") if is_file else args.glossary
 
     need = (["detector"] if args.detector == "local" else []) + (["lama"] if args.lama else [])
-    if need:
+    if args.device != "auto" or need:
         import models
 
+        models.set_device(args.device)
+    if need:
         for k in need:
             if not models.is_available(k):
                 print(f"{models.MODELS[k]['label']} 다운로드 중 ({models.MODELS[k]['size_mb']}MB)…")
@@ -71,6 +73,11 @@ def cmd_translate(args):
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
+    font_map = {
+        k: v
+        for k, v in (("narration", args.font_narration), ("sfx", args.font_sfx))
+        if v
+    } or None
     auto_names: dict[str, str] = {}
     done: dict[int, list] = {}
     failed = 0
@@ -125,6 +132,7 @@ def cmd_translate(args):
                 use_lama=args.lama,
                 stop_event=stop_event,
                 rtl=(args.direction == "rtl"),
+                font_map=font_map,
             )
         except InterruptedError:
             return
@@ -162,11 +170,20 @@ def cmd_translate(args):
 
 
 def cmd_render(args):
+    if args.device != "auto" or args.lama:
+        import models
+
+        models.set_device(args.device)
+    font_map = {
+        k: v
+        for k, v in (("narration", args.font_narration), ("sfx", args.font_sfx))
+        if v
+    } or None
     with Image.open(args.image) as im:
         img = im.convert("RGB")
     regions = load_regions(args.json)
     out = args.output or str(Path(args.image).with_name(Path(args.image).stem + "_ko.png"))
-    render(img, regions, args.font, use_lama=args.lama).save(out)
+    render(img, regions, args.font, use_lama=args.lama, font_map=font_map).save(out)
     print(f"저장 → {out}")
 
 
@@ -193,9 +210,12 @@ def main():
         default="rtl",
         help="읽기 방향: rtl=오른쪽→왼쪽(일본 만화, 기본) / ltr=왼쪽→오른쪽(웹툰·영미·중국)",
     )
-    t.add_argument("--font", help="한글 폰트 경로 (.ttf/.otf)")
+    t.add_argument("--font", help="대사/기본 한글 폰트 경로 (.ttf/.otf)")
+    t.add_argument("--font-narration", help="나레이션 전용 폰트 경로 (생략 시 기본 폰트)")
+    t.add_argument("--font-sfx", help="효과음 전용 폰트 경로 (생략 시 기본 폰트)")
     t.add_argument("--detector", choices=["gemini", "local"], default="gemini", help="글자 위치 찾기: gemini / local(로컬 감지 모델, 더 정확)")
     t.add_argument("--lama", action="store_true", help="그림 위 글자를 LaMa로 지우기")
+    t.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto", help="로컬 AI 가속 장치: auto(GPU 우선) / gpu / cpu")
     t.add_argument("--workers", type=int, default=2, help="동시에 번역할 페이지 수 (기본 2)")
     t.add_argument("--skip-existing", action="store_true", help="이미 결과(.png/.json)가 있으면 건너뜀")
     t.add_argument("--debug", action="store_true", help="감지 박스 확인용 이미지도 저장")
@@ -205,8 +225,11 @@ def main():
     r.add_argument("image", help="원본 이미지")
     r.add_argument("json", help="translate 가 만든 .json")
     r.add_argument("-o", "--output", help="저장 경로")
-    r.add_argument("--font", help="한글 폰트 경로")
+    r.add_argument("--font", help="대사/기본 한글 폰트 경로")
+    r.add_argument("--font-narration", help="나레이션 전용 폰트 경로")
+    r.add_argument("--font-sfx", help="효과음 전용 폰트 경로")
     r.add_argument("--lama", action="store_true", help="그림 위 글자를 LaMa로 지우기")
+    r.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto", help="로컬 AI 가속 장치: auto / gpu / cpu")
     r.set_defaults(func=cmd_render)
 
     args = ap.parse_args()

@@ -105,7 +105,8 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 | **LaMa로 그림 위 글자 지우기** | LaMa (208MB) | 효과음·그림 위 글자를 지운 자리를 스크린톤·배경까지 자연스럽게 복원. 말풍선은 기존처럼 배경색 채움 |
 
 - CPU로 동작하며 한 페이지에 몇 초 걸립니다 (PC 성능에 따라 다름). LaMa는 번역문만 고칠 때는 다시 돌지 않아요.
-- 그래픽카드를 쓰려면 `pip uninstall onnxruntime` 후 `pip install onnxruntime-directml` (Windows)
+- 그래픽카드를 쓰려면 `pip uninstall onnxruntime` 후 `pip install onnxruntime-directml` (Windows) — 또는 `pip install -r requirements-gpu.txt`. **GitHub Releases 배포 EXE/설치 파일은 DirectML GPU 가속이 기본 포함**되며, GPU 미지원·오류 시 자동으로 CPU로 전환됩니다.
+- 설정의 **가속 장치**(`--device auto|cpu`)에서 수동으로 CPU만 쓰도록 바꿀 수 있습니다.
 - 감지 모델 마스크는 프로젝트 파일에 함께 저장되어, 다시 열어도 그대로 사용
 
 ## 3-3. ⚠ 표시 (그림 훼손 방지)
@@ -128,10 +129,14 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 해적 모험물, 가볍고 유쾌한 말투
 ```
 
-## 5. 폰트
+## 5. 폰트 & 식자 품질
 
 `fonts/` 폴더에 `.ttf`/`.otf`를 넣으면 그 폰트를 씁니다. 없으면 Windows는 맑은 고딕 Bold를 사용합니다.
 만화용으로는 둥글고 굵은 무료 폰트가 잘 어울립니다 (상업적 이용 가능 여부는 폰트별 라이선스 확인).
+
+- **종류별 폰트 지정**: GUI 설정(또는 CLI `--font-narration`, `--font-sfx`)에서 대사·나레이션·효과음 폰트를 따로 지정할 수 있습니다.
+- **프로 수준 자동 식자**: 균형(DP) 줄바꿈, 페이지 기준 글자 크기 정규화, 좁은 말풍선 미세 장평 압축(88%), 원문 유채색 글자 유지, 효과음/간판 이중 외곽선 + 드롭 섀도우가 자동 적용됩니다.
+- **지우기·반응성 개선**: 단색뿐 아니라 그라데이션 말풍선 복원, LaMa 경계 페더링 블렌딩, 말풍선 형태(`_bubble_lobe`) 캐싱을 지원합니다.
 
 ## 6. 모델
 

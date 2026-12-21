@@ -106,9 +106,48 @@ class TestModels(unittest.TestCase):
 
         self.assertEqual(tuple(out[50, 50]), (0, 0, 255))
         self.assertEqual(tuple(out[50, 150]), (0, 255, 0))
+        # Feathered transition pixel right outside mask edge is softly blended (>0 and <255)
+        self.assertGreater(int(out[50, 39, 2]), 0)
+        self.assertLess(int(out[50, 39, 2]), 255)
         in_upscales = [interp for sh, ds, interp in calls if ds == (512, 512) and sh[0] < 512 and sh[1] < 512]
         self.assertTrue(in_upscales)
         self.assertTrue(all(i == cv2.INTER_CUBIC for i in in_upscales))
+
+    def test_device_controls_and_gpu_fallback(self):
+        orig_mode = models.get_device_mode()
+        try:
+            models.set_device("cpu")
+            self.assertEqual(models.get_device_mode(), "cpu")
+            self.assertIn("CPU", models.active_device_label())
+
+            models._sessions["detector"] = object()
+            models.set_device("auto")
+            self.assertNotIn("detector", models._sessions)
+
+            with mock.patch.object(models, "available_gpu_providers", return_value=["DmlExecutionProvider"]):
+                self.assertEqual(models.active_device_label(), "GPU (DirectML)")
+
+            class FailingGpuSess:
+                def get_providers(self):
+                    return ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+                def run(self, _, feed):
+                    raise RuntimeError("DML boom")
+
+            class OkCpuSess:
+                def get_providers(self):
+                    return ["CPUExecutionProvider"]
+
+                def run(self, _, feed):
+                    return ["ok"]
+
+            def fake_session(key, force_cpu=False):
+                return OkCpuSess() if force_cpu else FailingGpuSess()
+
+            with mock.patch.object(models, "_session", side_effect=fake_session):
+                self.assertEqual(models._run_with_fallback("detector", {}), ["ok"])
+        finally:
+            models.set_device(orig_mode)
 
 
 if __name__ == "__main__":
