@@ -21,7 +21,21 @@ from typing import Callable
 
 from PIL import Image
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QBrush, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QBrush,
+    QColor,
+    QFont,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -30,13 +44,13 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGraphicsItem,
     QGraphicsPixmapItem,
     QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsSimpleTextItem,
     QGraphicsView,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -49,13 +63,15 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
-    QStyle,
+    QStackedWidget,
     QStyledItemDelegate,
-    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QToolBar,
     QToolButton,
     QVBoxLayout,
@@ -85,6 +101,7 @@ from core import (
     unique_stem,
 )
 import models
+import ui_style
 import updater
 from version import APP_TITLE, APP_VERSION, GITHUB_REPO
 
@@ -281,11 +298,11 @@ class Page:
 
 
 class BoxItem(QGraphicsRectItem):
-    """드래그로 이동, 가장자리/모서리 드래그로 크기 조절"""
+    """드래그로 이동, 가장자리/모서리 드래그로 크기 조절 (선택 시 8점 리사이즈 핸들 표시)"""
 
-    HANDLE_PX = 7
+    HANDLE_PX = 8
 
-    def __init__(self, view: "ImageView", index: int, rect: QRectF, empty: bool):
+    def __init__(self, view: "ImageView", index: int, rect: QRectF, empty: bool, warn: bool = False):
         super().__init__(rect)
         self.view, self.index = view, index
         self.setFlags(
@@ -295,31 +312,69 @@ class BoxItem(QGraphicsRectItem):
         )
         self.setAcceptHoverEvents(True)
         self.setZValue(5)
-        self._color = QColor(255, 150, 0) if empty else QColor(30, 140, 255)
+        if warn:
+            self._color = QColor("#F43F5E")
+        elif empty:
+            self._color = QColor("#F59E0B")
+        else:
+            self._color = QColor("#3B82F6")
+        self._selected = False
         self._apply_style(False)
         label = QGraphicsSimpleTextItem(str(index + 1), self)
         f = QFont()
         f.setBold(True)
-        f.setPointSize(11)
+        f.setPointSize(10)
         label.setFont(f)
         label.setBrush(QBrush(QColor(255, 255, 255)))
         label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
         label.setPos(rect.topLeft())
-        bg = QGraphicsRectItem(label.boundingRect().adjusted(-3, -1, 3, 1), label)
+        bg = QGraphicsRectItem(label.boundingRect().adjusted(-5, -2, 5, 2), label)
         bg.setBrush(QBrush(self._color))
         bg.setPen(QPen(Qt.PenStyle.NoPen))
         bg.setFlag(QGraphicsItem.GraphicsItemFlag.ItemStacksBehindParent, True)
         self._label = label
+        self._label_bg = bg
         self._press_rect: QRectF | None = None
         self._resize_edges: tuple[bool, bool, bool, bool] | None = None
 
     def _apply_style(self, selected: bool):
-        pen = QPen(QColor(255, 50, 50) if selected else self._color, 3 if selected else 2)
+        self._selected = selected
+        border = QColor("#EF4444") if selected else self._color
+        pen = QPen(border, 2.5 if selected else 1.8)
         pen.setCosmetic(True)
         self.setPen(pen)
-        c = QColor(self._color)
-        c.setAlpha(40)
+        c = QColor(border if selected else self._color)
+        c.setAlpha(46 if selected else 32)
         self.setBrush(QBrush(c))
+        if hasattr(self, "_label_bg"):
+            self._label_bg.setBrush(QBrush(border))
+        self.update()
+
+    def paint(self, painter: QPainter, option, widget=None):
+        painter.setPen(self.pen())
+        painter.setBrush(self.brush())
+        painter.drawRect(self.rect())
+        if self._selected:
+            scale = self._scale()
+            hs = 4.0 / scale
+            r = self.rect()
+            cx, cy = r.center().x(), r.center().y()
+            pts = (
+                (r.left(), r.top()),
+                (cx, r.top()),
+                (r.right(), r.top()),
+                (r.right(), cy),
+                (r.right(), r.bottom()),
+                (cx, r.bottom()),
+                (r.left(), r.bottom()),
+                (r.left(), cy),
+            )
+            hpen = QPen(QColor("#EF4444"), 1.5)
+            hpen.setCosmetic(True)
+            painter.setPen(hpen)
+            painter.setBrush(QBrush(QColor("#FFFFFF")))
+            for px, py in pts:
+                painter.drawRect(QRectF(px - hs, py - hs, hs * 2, hs * 2))
 
     def _scale(self) -> float:
         return self.view.transform().m11() or 1.0
@@ -394,6 +449,87 @@ class BoxItem(QGraphicsRectItem):
 
 
 # ---------------------------------------------------------------------------
+# 원본/결과 분할 비교 오버레이
+# ---------------------------------------------------------------------------
+
+
+class SplitCompareItem(QGraphicsItem):
+    """이미지 위에 원본(좌) / 결과(우) 분할 비교 와이프 오버레이를 그린다."""
+
+    def __init__(self, view: "ImageView"):
+        super().__init__()
+        self.view = view
+        self._orig_pixmap = QPixmap()
+        self._bounds = QRectF()
+        self._ratio = 0.5
+        self.setZValue(8)
+        self.hide()
+
+    def set_data(self, orig_pixmap: QPixmap, bounds: QRectF):
+        self.prepareGeometryChange()
+        self._orig_pixmap = orig_pixmap
+        self._bounds = QRectF(bounds)
+        self.update()
+
+    def set_ratio(self, ratio: float):
+        self._ratio = max(0.02, min(0.98, ratio))
+        self.update()
+
+    def split_x(self) -> float:
+        return self._bounds.left() + self._bounds.width() * self._ratio
+
+    def boundingRect(self) -> QRectF:
+        return self._bounds
+
+    def paint(self, painter: QPainter, option, widget=None):
+        if self._bounds.isEmpty() or self._orig_pixmap.isNull():
+            return
+        w, h = self._bounds.width(), self._bounds.height()
+        sx = w * self._ratio
+
+        # 좌측 원본 영역 클리핑 렌더링
+        painter.save()
+        painter.setClipRect(QRectF(0, 0, sx, h))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawPixmap(self._bounds, self._orig_pixmap, QRectF(self._orig_pixmap.rect()))
+        painter.restore()
+
+        # 세로 분할선 + 중앙 그립 핸들 (화면 픽셀 기준 고정 크기)
+        scale = max(0.05, self.view.transform().m11() or 1.0)
+        line_pen = QPen(QColor("#3B82F6"), 2.0)
+        line_pen.setCosmetic(True)
+        painter.setPen(line_pen)
+        painter.drawLine(QPointF(sx, 0), QPointF(sx, h))
+
+        # 중앙 원형 드래그 핸들
+        r_px = 14.0 / scale
+        cy = h * 0.5
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(QBrush(QColor("#3B82F6")))
+        ring_pen = QPen(QColor("#FFFFFF"), 2.0)
+        ring_pen.setCosmetic(True)
+        painter.setPen(ring_pen)
+        painter.drawEllipse(QPointF(sx, cy), r_px, r_px)
+
+        # 핸들 안쪽 화살표 (◀ ▶)
+        arr = 4.5 / scale
+        gap = 2.5 / scale
+        arrow_pen = QPen(QColor("#FFFFFF"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        arrow_pen.setCosmetic(True)
+        painter.setPen(arrow_pen)
+        lp = QPainterPath()
+        lp.moveTo(sx - gap, cy - arr)
+        lp.lineTo(sx - gap - arr, cy)
+        lp.lineTo(sx - gap, cy + arr)
+        painter.drawPath(lp)
+        rp = QPainterPath()
+        rp.moveTo(sx + gap, cy - arr)
+        rp.lineTo(sx + gap + arr, cy)
+        rp.lineTo(sx + gap, cy + arr)
+        painter.drawPath(rp)
+
+
+# ---------------------------------------------------------------------------
 # 이미지 뷰어
 # ---------------------------------------------------------------------------
 
@@ -403,109 +539,214 @@ class ImageView(QGraphicsView):
     box_selected = Signal(int)
     box_drawn = Signal(QRectF)
     zoom_changed = Signal(float)
+    fit_mode_changed = Signal(str)
+
+    MIN_ZOOM = 0.05
+    MAX_ZOOM = 16.0
+    FIT_PADDING = 24
 
     def __init__(self):
         super().__init__()
-        self.drop_hover = False
         self.setScene(QGraphicsScene(self))
+        self._frame_item = QGraphicsRectItem()
+        self._frame_item.setZValue(-1)
+        self._frame_item.hide()
+        self.scene().addItem(self._frame_item)
+
         self.pix_item = QGraphicsPixmapItem()
         self.pix_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.scene().addItem(self.pix_item)
+
+        self.compare_item = SplitCompareItem(self)
+        self.scene().addItem(self.compare_item)
+        self.compare_mode = False
+        self._dragging_split = False
+
         self.hl = QGraphicsRectItem()
-        pen = QPen(QColor(255, 60, 60), 4)
+        pen = QPen(QColor("#EF4444"), 3.0)
         pen.setCosmetic(True)
         self.hl.setPen(pen)
+        hl_fill = QColor("#EF4444")
+        hl_fill.setAlpha(28)
+        self.hl.setBrush(QBrush(hl_fill))
         self.hl.setZValue(10)
         self.hl.hide()
         self.scene().addItem(self.hl)
+
         self.boxes: list[BoxItem] = []
         self.edit_mode = False
         self._draw_start: QPointF | None = None
         self._rubber: QGraphicsRectItem | None = None
         self._pan_start = None
+        self.fit_mode: str = "height"
+        self._last_fit_mode: str = "height"
+        self._refitting = False
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setBackgroundBrush(QColor(45, 45, 48))
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.SmartViewportUpdate)
+        self.set_canvas_theme("dark")
         self._has_image = False
 
+    def set_canvas_theme(self, theme: str = "dark"):
+        t = ui_style.get_tokens(theme)
+        self.setBackgroundBrush(QColor(t["bg_canvas"]))
+        pen = QPen(QColor(t["border_strong"]), 1.0)
+        pen.setCosmetic(True)
+        self._frame_item.setPen(pen)
+        self._frame_item.setBrush(QBrush(QColor(t["bg_panel"])))
+
     # --- 이미지 ---
-    def set_qimage(self, qimg: QImage | None, keep_view: bool = False):
+    def _update_pixmap_common(self, pm: QPixmap, keep_view: bool, orig_pm: QPixmap | None = None):
+        self.pix_item.setPixmap(pm)
+        rect = QRectF(0, 0, pm.width(), pm.height())
+        self.scene().setSceneRect(rect)
+        self._frame_item.setRect(rect)
+        self._frame_item.show()
+        if orig_pm is not None and not orig_pm.isNull():
+            self.compare_item.set_data(orig_pm, rect)
+            self.compare_item.setVisible(self.compare_mode and not self.edit_mode)
+        else:
+            self.compare_item.hide()
+        if not keep_view or not self._has_image:
+            self.apply_fit()
+        self._has_image = True
+
+    def set_qimage(self, qimg: QImage | None, keep_view: bool = False, orig_qimg: QImage | None = None):
         if qimg is None or qimg.isNull():
             self.pix_item.setPixmap(QPixmap())
+            self._frame_item.hide()
+            self.compare_item.hide()
             self.hl.hide()
             self.clear_boxes()
             self._has_image = False
+            self.zoom_changed.emit(1.0)
             return
-        self.pix_item.setPixmap(QPixmap.fromImage(qimg))
-        self.scene().setSceneRect(0, 0, qimg.width(), qimg.height())
-        if not keep_view or not self._has_image:
-            self.fit_width()
-        self._has_image = True
+        pm = QPixmap.fromImage(qimg)
+        orig_pm = QPixmap.fromImage(orig_qimg) if (orig_qimg is not None and not orig_qimg.isNull()) else None
+        self._update_pixmap_common(pm, keep_view=keep_view, orig_pm=orig_pm)
 
-    def set_image(self, img: Image.Image | None, keep_view: bool = False):
+    def set_image(self, img: Image.Image | None, keep_view: bool = False, orig_img: Image.Image | None = None):
         if img is None:
             self.set_qimage(None, keep_view=keep_view)
             return
-        self.pix_item.setPixmap(pil_to_qpixmap(img))
-        self.scene().setSceneRect(0, 0, img.width, img.height)
-        if not keep_view or not self._has_image:
-            self.fit_width()
-        self._has_image = True
+        pm = pil_to_qpixmap(img)
+        orig_pm = pil_to_qpixmap(orig_img) if orig_img is not None else None
+        self._update_pixmap_common(pm, keep_view=keep_view, orig_pm=orig_pm)
+
+    def set_compare_mode(self, on: bool, orig_img: Image.Image | None = None):
+        self.compare_mode = on
+        if on and not self.edit_mode and orig_img is not None and self._has_image:
+            self.compare_item.set_data(pil_to_qpixmap(orig_img), self.scene().sceneRect())
+            self.compare_item.show()
+        else:
+            self.compare_item.hide()
+
+    # --- 맞춤 & 줌 ---
+    def current_zoom(self) -> float:
+        return float(self.transform().m11() or 1.0)
+
+    def _apply_scale(self, scale: float, mode: str, center_top: bool = False):
+        r = self.scene().sceneRect()
+        if r.width() <= 0 or r.height() <= 0:
+            self.fit_mode = mode
+            if mode in ("width", "height", "page"):
+                self._last_fit_mode = mode
+            self.fit_mode_changed.emit(mode)
+            return
+        s = max(self.MIN_ZOOM, min(self.MAX_ZOOM, scale))
+        self._refitting = True
+        try:
+            self.resetTransform()
+            self.scale(s, s)
+            if center_top:
+                self.centerOn(r.width() / 2, 0)
+            else:
+                self.centerOn(r.width() / 2, r.height() / 2)
+        finally:
+            self._refitting = False
+        self.fit_mode = mode
+        if mode in ("width", "height", "page"):
+            self._last_fit_mode = mode
+        self.zoom_changed.emit(self.current_zoom())
+        self.fit_mode_changed.emit(mode)
 
     def fit_width(self):
         r = self.scene().sceneRect()
         if r.width() <= 0:
+            self.fit_mode = "width"
+            self._last_fit_mode = "width"
+            self.fit_mode_changed.emit("width")
             return
-        self.resetTransform()
-        s = (self.viewport().width() - 4) / r.width()
-        self.scale(s, s)
-        self.centerOn(r.width() / 2, 0)
-        self.zoom_changed.emit(self.transform().m11())
+        vw = max(16, self.viewport().width() - self.FIT_PADDING)
+        self._apply_scale(vw / r.width(), "width", center_top=True)
+
+    def fit_height(self):
+        r = self.scene().sceneRect()
+        if r.height() <= 0:
+            self.fit_mode = "height"
+            self._last_fit_mode = "height"
+            self.fit_mode_changed.emit("height")
+            return
+        vh = max(16, self.viewport().height() - self.FIT_PADDING)
+        self._apply_scale(vh / r.height(), "height", center_top=False)
+
+    def fit_page(self):
+        r = self.scene().sceneRect()
+        if r.width() <= 0 or r.height() <= 0:
+            self.fit_mode = "page"
+            self._last_fit_mode = "page"
+            self.fit_mode_changed.emit("page")
+            return
+        vw = max(16, self.viewport().width() - self.FIT_PADDING)
+        vh = max(16, self.viewport().height() - self.FIT_PADDING)
+        self._apply_scale(min(vw / r.width(), vh / r.height()), "page", center_top=False)
+
+    def set_fit_mode(self, mode: str):
+        if mode == "width":
+            self.fit_width()
+        elif mode == "page":
+            self.fit_page()
+        else:
+            self.fit_height()
+
+    def apply_fit(self):
+        self.set_fit_mode(self._last_fit_mode)
+
+    def zoom_reset(self):
+        self._apply_scale(1.0, "free", center_top=False)
 
     def actual_size(self):
+        self.zoom_reset()
+
+    def zoom_by(self, factor: float):
         if not self._has_image:
             return
-        self.resetTransform()
-        self.zoom_changed.emit(1.0)
+        cur = self.current_zoom()
+        target = max(self.MIN_ZOOM, min(self.MAX_ZOOM, cur * factor))
+        if cur > 0:
+            adj = target / cur
+            self.scale(adj, adj)
+        self.fit_mode = "free"
+        self.zoom_changed.emit(self.current_zoom())
+        self.fit_mode_changed.emit("free")
 
-    def set_drop_hover(self, on: bool):
-        if self.drop_hover != on:
-            self.drop_hover = on
-            self.viewport().update()
-
-    def drawForeground(self, painter: QPainter, rect: QRectF):
-        super().drawForeground(painter, rect)
-        if self._has_image and not self.drop_hover:
-            return
-        painter.save()
-        painter.resetTransform()
-        vp = QRectF(self.viewport().rect()).adjusted(24, 24, -24, -24)
-        if self.drop_hover:
-            painter.fillRect(vp, QColor(60, 140, 255, 40))
-        pen = QPen(QColor(120, 170, 255) if self.drop_hover else QColor(110, 110, 118), 2, Qt.PenStyle.DashLine)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(vp, 14, 14)
-        if not self._has_image or self.drop_hover:
-            f = QFont(self.font())
-            f.setPointSize(f.pointSize() + 6)
-            f.setBold(True)
-            painter.setFont(f)
-            painter.setPen(QColor(225, 225, 230))
-            title = "여기에 놓으면 추가됩니다" if self.drop_hover else "이미지나 폴더를 여기에 끌어다 놓으세요"
-            painter.drawText(vp.adjusted(0, -40, 0, -40), Qt.AlignmentFlag.AlignCenter, title)
-            if not self.drop_hover:
-                f.setPointSize(f.pointSize() - 6)
-                f.setBold(False)
-                painter.setFont(f)
-                painter.setPen(QColor(160, 160, 168))
-                painter.drawText(
-                    vp.adjusted(0, 30, 0, 30),
-                    Qt.AlignmentFlag.AlignCenter,
-                    "Ctrl+I 이미지 추가 · Ctrl+O 프로젝트 열기\nPNG · JPG · WEBP · BMP, 프로젝트(.mtproj)",
-                )
-        painter.restore()
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if not self._refitting and self._has_image and self.fit_mode in ("width", "height", "page"):
+            r = self.scene().sceneRect()
+            if r.width() > 0 and r.height() > 0:
+                vw = max(16, self.viewport().width() - self.FIT_PADDING)
+                vh = max(16, self.viewport().height() - self.FIT_PADDING)
+                if self.fit_mode == "width":
+                    want = vw / r.width()
+                elif self.fit_mode == "height":
+                    want = vh / r.height()
+                else:
+                    want = min(vw / r.width(), vh / r.height())
+                if abs(want - self.current_zoom()) > 0.008:
+                    self.set_fit_mode(self.fit_mode)
 
     def highlight(self, r: Region | None):
         if r is None or self.edit_mode:
@@ -520,6 +761,8 @@ class ImageView(QGraphicsView):
         self.edit_mode = on
         self.setDragMode(QGraphicsView.DragMode.NoDrag if on else QGraphicsView.DragMode.ScrollHandDrag)
         self.hl.hide()
+        if on:
+            self.compare_item.hide()
 
     def clear_boxes(self):
         for b in self.boxes:
@@ -529,7 +772,13 @@ class ImageView(QGraphicsView):
     def show_boxes(self, regions: list[Region], selected: int = -1):
         self.clear_boxes()
         for i, r in enumerate(regions):
-            b = BoxItem(self, i, QRectF(r.x1, r.y1, r.w, r.h), empty=not r.translation.strip())
+            b = BoxItem(
+                self,
+                i,
+                QRectF(r.x1, r.y1, r.w, r.h),
+                empty=not r.translation.strip(),
+                warn=bool(r.warn),
+            )
             self.scene().addItem(b)
             self.boxes.append(b)
         self.select_box(selected)
@@ -543,23 +792,40 @@ class ImageView(QGraphicsView):
         if 0 <= idx < len(self.boxes):
             self.ensureVisible(self.boxes[idx], 40, 40)
 
-    # --- 마우스: 편집 모드에서 빈 곳 드래그 = 새 박스, 가운데 버튼 = 화면 이동 ---
+    # --- 마우스: 분할 비교 드래그 / 편집 모드 새 박스 / 가운데 버튼 이동 ---
+    def _near_split_line(self, pos) -> bool:
+        if not (self.compare_mode and self.compare_item.isVisible() and not self.edit_mode):
+            return False
+        scene_pt = self.mapToScene(pos.toPoint())
+        tol = 16.0 / max(0.05, self.current_zoom())
+        return abs(scene_pt.x() - self.compare_item.split_x()) <= tol
+
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.MiddleButton:
             self._pan_start = e.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
+        if e.button() == Qt.MouseButton.LeftButton and self._near_split_line(e.position()):
+            self._dragging_split = True
+            self.setCursor(Qt.CursorShape.SplitHCursor)
+            return
         if self.edit_mode and e.button() == Qt.MouseButton.LeftButton:
             item = self.itemAt(e.position().toPoint())
-            on_box = item is not None and (isinstance(item, BoxItem) or isinstance(item.parentItem(), BoxItem)
-                                           or (item.parentItem() and isinstance(item.parentItem().parentItem(), BoxItem)))
+            on_box = item is not None and (
+                isinstance(item, BoxItem)
+                or isinstance(item.parentItem(), BoxItem)
+                or (item.parentItem() and isinstance(item.parentItem().parentItem(), BoxItem))
+            )
             if not on_box:
                 self.scene().clearSelection()
                 self._draw_start = self.mapToScene(e.position().toPoint())
                 self._rubber = QGraphicsRectItem()
-                pen = QPen(QColor(0, 200, 120), 2, Qt.PenStyle.DashLine)
+                pen = QPen(QColor("#22C55E"), 2, Qt.PenStyle.DashLine)
                 pen.setCosmetic(True)
                 self._rubber.setPen(pen)
+                fill = QColor("#22C55E")
+                fill.setAlpha(35)
+                self._rubber.setBrush(QBrush(fill))
                 self._rubber.setZValue(20)
                 self.scene().addItem(self._rubber)
                 return
@@ -572,15 +838,30 @@ class ImageView(QGraphicsView):
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - int(d.x()))
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - int(d.y()))
             return
+        if self._dragging_split:
+            r = self.scene().sceneRect()
+            if r.width() > 0:
+                sx = self.mapToScene(e.position().toPoint()).x()
+                self.compare_item.set_ratio(sx / r.width())
+            return
         if self._rubber is not None:
             p = self.mapToScene(e.position().toPoint())
             self._rubber.setRect(QRectF(self._draw_start, p).normalized())
             return
+        if not self.edit_mode and self.compare_mode and self.compare_item.isVisible():
+            if self._near_split_line(e.position()):
+                self.setCursor(Qt.CursorShape.SplitHCursor)
+            else:
+                self.unsetCursor()
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
         if self._pan_start is not None and e.button() == Qt.MouseButton.MiddleButton:
             self._pan_start = None
+            self.unsetCursor()
+            return
+        if self._dragging_split and e.button() == Qt.MouseButton.LeftButton:
+            self._dragging_split = False
             self.unsetCursor()
             return
         if self._rubber is not None:
@@ -595,10 +876,7 @@ class ImageView(QGraphicsView):
     def wheelEvent(self, e):
         if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
             f = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
-            z = self.transform().m11() * f
-            if 0.05 <= z <= 8:
-                self.scale(f, f)
-                self.zoom_changed.emit(self.transform().m11())
+            self.zoom_by(f)
         else:
             super().wheelEvent(e)
 
@@ -744,7 +1022,12 @@ class TranslateWorker(QThread):
                     self.fresh[idx] = regions
                     for k, v in names:
                         self.auto.setdefault(k, v)
-                self.page_done.emit(idx, out, regions, {"names": names, "mask": mask, "cache": cache, "skipped": skipped, "usage": usage})
+                self.page_done.emit(
+                    idx,
+                    out,
+                    regions,
+                    {"names": names, "mask": mask, "cache": cache, "skipped": skipped, "usage": usage},
+                )
                 return
             out, regions = translate_image(
                 page.image,
@@ -1044,7 +1327,8 @@ class ExportWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.resize(1560, 940)
+        self.resize(1580, 960)
+        self.setMinimumSize(1060, 680)
         self.setAcceptDrops(True)
         self.settings = QSettings("MangaKo", "MangaTranslator")
         self.pages: list[Page] = []
@@ -1064,13 +1348,21 @@ class MainWindow(QMainWindow):
         self.project_path: str | None = None
         self.dirty = False
         self._filling_table = False
+        self._updating_detail = False
+        self._detail_undo_row = -1
+        self._page_filter = "all"
+        self._theme = "dark"
+        self._tb_actions: list[tuple[QAction, str, str]] = []
+        self._themed_buttons: list[tuple[QPushButton, str, str]] = []
 
         self._build_actions()
         self._build_body()
         self._build_statusbar()
         self._load_settings()
+        self.apply_theme(self._theme)
         self._update_title()
         self._update_buttons()
+        self._update_status_pills()
 
         self.rerender_timer = QTimer(self, singleShot=True, interval=250)
         self.rerender_timer.timeout.connect(self.rerender_current)
@@ -1091,7 +1383,37 @@ class MainWindow(QMainWindow):
         self.addAction(a)
         return a
 
+    def _add_tb_button(
+        self,
+        tb: QToolBar,
+        action: QAction,
+        icon_name: str,
+        variant: str = "default",
+        icon_only: bool = False,
+        label: str | None = None,
+    ) -> QToolButton:
+        if label is not None:
+            action.setIconText(label)
+        btn = QToolButton(tb)
+        btn.setDefaultAction(action)
+        btn.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonIconOnly if icon_only else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        btn.setIconSize(QSize(15, 15))
+        if variant != "default":
+            btn.setProperty("variant", variant)
+        tb.addWidget(btn)
+        self._tb_actions.append((action, icon_name, variant))
+        return btn
+
+    def _register_icon_btn(self, btn: QPushButton, icon_name: str, variant: str = "default"):
+        btn.setIconSize(QSize(15, 15))
+        if variant != "default":
+            btn.setProperty("variant", variant)
+        self._themed_buttons.append((btn, icon_name, variant))
+
     def _build_actions(self):
+        # 파일 메뉴
         m = self.menuBar().addMenu("파일")
         m.addAction(self._act("새 프로젝트", self.new_project, "Ctrl+N"))
         m.addAction(self._act("프로젝트 열기…", self.open_project, "Ctrl+O"))
@@ -1106,22 +1428,75 @@ class MainWindow(QMainWindow):
         self.act_export = self._act("결과 이미지 내보내기…", self.export_results, "Ctrl+E")
         m.addAction(self.act_export)
 
+        # 편집 메뉴
         edit_menu = self.menuBar().addMenu("편집")
         self.act_undo = self._act("실행 취소", self.undo)
         self.act_undo.setToolTip("실행 취소 (Ctrl+Z)")
         self.act_redo = self._act("다시 실행", self.redo)
         self.act_redo.setToolTip("다시 실행 (Ctrl+Y)")
+        self.act_edit = self._act("박스 편집", self.toggle_edit_mode, checkable=True)
+        self.act_edit.setToolTip(
+            "박스 편집 모드 (B)\n· 빈 곳 드래그: 새 박스\n· 박스 드래그: 이동\n· 가장자리 드래그: 크기 조절\n· Delete: 삭제"
+        )
+        self.act_boxes = self._act("빈 박스 번역", self.translate_empty_boxes, "Ctrl+Shift+T")
+        self.act_boxes.setToolTip("번역문이 비어 있는 박스(직접 그린 박스)만 Gemini로 번역")
         edit_menu.addAction(self.act_undo)
         edit_menu.addAction(self.act_redo)
+        edit_menu.addSeparator()
+        edit_menu.addAction(self.act_edit)
+        edit_menu.addAction(self.act_boxes)
 
+        # 보기 메뉴
+        view_menu = self.menuBar().addMenu("보기")
+        self.act_fit_width = self._act("폭 맞춤", lambda: self.view.fit_width(), "Ctrl+2")
+        self.act_fit_height = self._act("세로 맞춤", lambda: self.view.fit_height(), "Ctrl+3")
+        self.act_fit_page = self._act("화면 맞춤", lambda: self.view.fit_page(), "Ctrl+0")
+        self.act_zoom_100 = self._act("실제 크기 (100%)", lambda: self.view.zoom_reset(), "Ctrl+1")
+        self.act_zoom_in = self._act("확대", lambda: self.view.zoom_by(1.2), "Ctrl+=")
+        self.act_zoom_out = self._act("축소", lambda: self.view.zoom_by(1 / 1.2), "Ctrl+-")
+        self.act_prev_page = self._act("이전 페이지", lambda: self.step_page(-1), "Alt+Left")
+        self.act_next_page = self._act("다음 페이지", lambda: self.step_page(1), "Alt+Right")
+        view_menu.addAction(self.act_fit_width)
+        view_menu.addAction(self.act_fit_height)
+        view_menu.addAction(self.act_fit_page)
+        view_menu.addAction(self.act_zoom_100)
+        view_menu.addSeparator()
+        view_menu.addAction(self.act_zoom_in)
+        view_menu.addAction(self.act_zoom_out)
+        view_menu.addSeparator()
+        view_menu.addAction(self.act_prev_page)
+        view_menu.addAction(self.act_next_page)
+        view_menu.addSeparator()
+        self.act_toggle_left = self._act("페이지 패널 표시", self._toggle_left_pane, checkable=True)
+        self.act_toggle_left.setChecked(True)
+        self.act_toggle_right = self._act("인스펙터 패널 표시", self._toggle_right_pane, checkable=True)
+        self.act_toggle_right.setChecked(True)
+        view_menu.addAction(self.act_toggle_left)
+        view_menu.addAction(self.act_toggle_right)
+        view_menu.addSeparator()
+        theme_menu = view_menu.addMenu("테마")
+        theme_grp = QActionGroup(self)
+        theme_grp.setExclusive(True)
+        self.act_theme_dark = self._act("다크 스튜디오", lambda: self.set_theme("dark"), checkable=True)
+        self.act_theme_light = self._act("라이트 스튜디오", lambda: self.set_theme("light"), checkable=True)
+        theme_grp.addAction(self.act_theme_dark)
+        theme_grp.addAction(self.act_theme_light)
+        self.act_theme_dark.setChecked(True)
+        theme_menu.addAction(self.act_theme_dark)
+        theme_menu.addAction(self.act_theme_light)
+
+        # 도구 메뉴
         tools = self.menuBar().addMenu("도구")
         for key in models.MODELS:
-            tools.addAction(self._act(
-                f"{models.MODELS[key]['label']} 다운로드 ({models.MODELS[key]['size_mb']}MB)",
-                lambda _=False, k=key: self.download_models([k], force=True),
-            ))
+            tools.addAction(
+                self._act(
+                    f"{models.MODELS[key]['label']} 다운로드 ({models.MODELS[key]['size_mb']}MB)",
+                    lambda _=False, k=key: self.download_models([k], force=True),
+                )
+            )
         tools.addAction(self._act("모델 폴더 열기", lambda: __import__("webbrowser").open(models.model_dir().as_uri())))
 
+        # 도움말 메뉴
         help_menu = self.menuBar().addMenu("도움말")
         self.act_update = self._act("업데이트 확인…", lambda: self.check_updates(manual=True))
         self.act_auto_update = self._act("시작 시 자동으로 업데이트 확인", lambda *_: self._save_settings(), checkable=True)
@@ -1131,18 +1506,20 @@ class MainWindow(QMainWindow):
         help_menu.addSeparator()
         help_menu.addAction(self._act(f"정보 (v{APP_VERSION})", self.show_about))
 
+        # 상단 스튜디오 커맨드 바
         tb = QToolBar("도구")
-        tb.setObjectName("mainToolbar")
+        tb.setObjectName("MainToolBar")
         tb.setMovable(False)
-        tb.setIconSize(QSize(18, 18))
-        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        tb.setFloatable(False)
         self.addToolBar(tb)
         self.toolbar = tb
-        tb.addAction(self.act_add)
-        tb.addAction(self.act_folder)
+
+        self._add_tb_button(tb, self.act_add, "image_add", label="이미지")
+        self._add_tb_button(tb, self.act_folder, "folder", label="폴더")
         self.act_clear = self._act("목록 비우기", self.clear_pages)
-        tb.addAction(self.act_clear)
+        self._add_tb_button(tb, self.act_clear, "trash", variant="ghost", icon_only=True)
         tb.addSeparator()
+
         self.act_scan = self._act("박스 찾기", lambda: self.start_scan(all_pages=True), "Ctrl+D")
         self.act_scan.setToolTip(
             "1단계 · 박스 찾기 (Ctrl+D)\nPC의 감지 모델로 대사 위치만 찾습니다 (API 사용 안 함).\n"
@@ -1155,313 +1532,370 @@ class MainWindow(QMainWindow):
             "'박스 확인' 상태 페이지 전체 대상 · ▾ 메뉴에서 현재 페이지만"
         )
         self.act_box_tr_one = self._act("현재 페이지만 박스 기준 번역", lambda: self.start_box_translate(all_pages=False))
-        tb.addAction(self.act_scan)
-        tb.addAction(self.act_box_tr)
-        for act, sub in ((self.act_scan, self.act_scan_one), (self.act_box_tr, self.act_box_tr_one)):
-            w = tb.widgetForAction(act)
-            if isinstance(w, QToolButton):
-                menu = QMenu(w)
-                menu.addAction(sub)
-                w.setMenu(menu)
-                w.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        btn_scan = self._add_tb_button(tb, self.act_scan, "scan_box", label="박스 찾기")
+        btn_box_tr = self._add_tb_button(tb, self.act_box_tr, "check_box", label="박스 번역")
+        for w_btn, sub in ((btn_scan, self.act_scan_one), (btn_box_tr, self.act_box_tr_one)):
+            sub_menu = QMenu(w_btn)
+            sub_menu.addAction(sub)
+            w_btn.setMenu(sub_menu)
+            w_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         tb.addSeparator()
+
         self.act_all = self._act("전체 번역", lambda: self.start_translate(all_pages=True), "F5")
         self.act_one = self._act("현재 페이지 번역", lambda: self.start_translate(all_pages=False), "Ctrl+T")
         self.act_stop = self._act("중지", self.stop_translate)
-        for a in (self.act_all, self.act_one, self.act_stop):
-            tb.addAction(a)
+        self._add_tb_button(tb, self.act_all, "play", variant="primary", label="전체 번역")
+        self._add_tb_button(tb, self.act_one, "page_translate", label="현재 페이지")
+        self._add_tb_button(tb, self.act_stop, "stop", variant="danger", label="중지")
         tb.addSeparator()
-        self.act_edit = self._act("박스 편집", self.toggle_edit_mode, checkable=True)
-        self.act_edit.setToolTip(
-            "박스 편집 모드 (B)\n· 빈 곳 드래그: 새 박스\n· 박스 드래그: 이동\n· 가장자리 드래그: 크기 조절\n· Delete: 삭제"
-        )
-        self.act_boxes = self._act("빈 박스 번역", self.translate_empty_boxes, "Ctrl+Shift+T")
-        self.act_boxes.setToolTip("번역문이 비어 있는 박스(직접 그린 박스)만 Gemini로 번역")
-        tb.addAction(self.act_edit)
-        tb.addAction(self.act_boxes)
-        tb.addSeparator()
-        tb.addAction(self.act_export)
 
-        sp = QStyle.StandardPixmap
-        icons = {
-            self.act_add: sp.SP_FileIcon,
-            self.act_folder: sp.SP_DirOpenIcon,
-            self.act_clear: sp.SP_DialogResetButton,
-            self.act_all: sp.SP_MediaPlay,
-            self.act_one: sp.SP_ArrowForward,
-            self.act_stop: sp.SP_MediaStop,
-            self.act_edit: sp.SP_FileDialogDetailedView,
-            self.act_boxes: sp.SP_BrowserReload,
-            self.act_export: sp.SP_DialogSaveButton,
-            self.act_scan: sp.SP_FileDialogContentsView,
-            self.act_box_tr: sp.SP_DialogApplyButton,
-        }
-        for a, ic in icons.items():
-            a.setIcon(self.style().standardIcon(ic))
-        btn = tb.widgetForAction(self.act_all)
-        if isinstance(btn, QToolButton):
-            btn.setObjectName("primaryAction")
+        self._add_tb_button(tb, self.act_edit, "edit_box", label="박스 편집")
+        self._add_tb_button(tb, self.act_boxes, "sparkles", label="빈 박스")
+        self._add_tb_button(tb, self.act_undo, "undo", variant="icon", icon_only=True)
+        self._add_tb_button(tb, self.act_redo, "redo", variant="icon", icon_only=True)
+
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        tb.addWidget(spacer)
+
+        self._add_tb_button(tb, self.act_export, "export", variant="success", label="내보내기")
+        tb.addSeparator()
+
+        self.btn_theme_toggle = QPushButton()
+        self.btn_theme_toggle.setToolTip("다크 / 라이트 테마 전환")
+        self.btn_theme_toggle.clicked.connect(self.toggle_theme)
+        self._register_icon_btn(self.btn_theme_toggle, "sun", variant="icon")
+        tb.addWidget(self.btn_theme_toggle)
+
+        self._add_tb_button(tb, self.act_toggle_left, "sidebar_left", variant="icon", icon_only=True)
+        self._add_tb_button(tb, self.act_toggle_right, "sidebar_right", variant="icon", icon_only=True)
+
+    def _make_card(self, title: str, subtitle: str = "") -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("SettingCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(8)
+        head = QLabel(title)
+        head.setObjectName("SectionTitle")
+        lay.addWidget(head)
+        if subtitle:
+            sub = QLabel(subtitle)
+            sub.setObjectName("MutedLabel")
+            sub.setWordWrap(True)
+            lay.addWidget(sub)
+        return card, lay
 
     def _build_body(self):
-        split = QSplitter(Qt.Orientation.Horizontal)
+        self.main_split = QSplitter(Qt.Orientation.Horizontal)
+        self.main_split.setChildrenCollapsible(False)
 
-        left = QWidget()
-        ll = QVBoxLayout(left)
+        # ===== 좌측: 페이지 네비게이터 =====
+        self.left_pane = QWidget()
+        self.left_pane.setObjectName("LeftPane")
+        self.left_pane.setMinimumWidth(220)
+        ll = QVBoxLayout(self.left_pane)
         ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(0)
+
+        left_header = QFrame()
+        left_header.setObjectName("PaneHeader")
+        lhl = QHBoxLayout(left_header)
+        lhl.setContentsMargins(12, 9, 10, 9)
+        lhl.setSpacing(6)
+        lbl_pages_title = QLabel("페이지")
+        lbl_pages_title.setObjectName("SectionTitle")
+        self.lbl_page_summary = QLabel("0장")
+        self.lbl_page_summary.setObjectName("BadgePill")
+        self.lbl_page_warns = QLabel("")
+        self.lbl_page_warns.setObjectName("WarnPill")
+        self.lbl_page_warns.hide()
+        lhl.addWidget(lbl_pages_title)
+        lhl.addStretch()
+        lhl.addWidget(self.lbl_page_warns)
+        lhl.addWidget(self.lbl_page_summary)
+        ll.addWidget(left_header)
+
+        # 상태 필터 칩
+        filter_bar = QWidget()
+        fbl = QHBoxLayout(filter_bar)
+        fbl.setContentsMargins(8, 7, 8, 4)
+        fbl.setSpacing(4)
+        self._filter_group = QButtonGroup(self)
+        self._filter_group.setExclusive(True)
+        for key, text in (("all", "전체"), ("wait", "대기"), ("done", "완료"), ("issue", "주의")):
+            chip = QPushButton(text)
+            chip.setCheckable(True)
+            chip.setProperty("variant", "chip")
+            chip.setProperty("filter_key", key)
+            if key == "all":
+                chip.setChecked(True)
+            chip.clicked.connect(lambda _=False, k=key: self._set_page_filter(k))
+            self._filter_group.addButton(chip)
+            fbl.addWidget(chip)
+        fbl.addStretch()
+        ll.addWidget(filter_bar)
+
         self.page_list = QListWidget()
-        self.page_list.setIconSize(QSize(56, 76))
+        self.page_list.setIconSize(QSize(54, 74))
         self.page_list.setMinimumWidth(200)
+        self.page_list.setSpacing(2)
         self.page_list.currentRowChanged.connect(self.select_page)
         self.page_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.page_list.customContextMenuRequested.connect(self._on_page_list_menu)
-        ll.addWidget(self.page_list)
-        page_btns = QHBoxLayout()
-        self.btn_page_up = QPushButton("↑")
+        ll.addWidget(self.page_list, 1)
+
+        left_footer = QFrame()
+        left_footer.setObjectName("PaneFooter")
+        page_btns = QHBoxLayout(left_footer)
+        page_btns.setContentsMargins(8, 7, 8, 7)
+        page_btns.setSpacing(4)
+        self.btn_page_up = QPushButton()
         self.btn_page_up.setToolTip("선택한 페이지를 위로 이동")
-        self.btn_page_up.setFixedWidth(36)
+        self.btn_page_up.setFixedWidth(32)
+        self._register_icon_btn(self.btn_page_up, "chevron_up", variant="icon")
         self.btn_page_up.clicked.connect(lambda: self.move_page(self.current, -1))
-        self.btn_page_down = QPushButton("↓")
+        self.btn_page_down = QPushButton()
         self.btn_page_down.setToolTip("선택한 페이지를 아래로 이동")
-        self.btn_page_down.setFixedWidth(36)
+        self.btn_page_down.setFixedWidth(32)
+        self._register_icon_btn(self.btn_page_down, "chevron_down", variant="icon")
         self.btn_page_down.clicked.connect(lambda: self.move_page(self.current, 1))
         self.btn_page_del = QPushButton("제거")
         self.btn_page_del.setToolTip("선택한 페이지를 목록에서 제거")
+        self._register_icon_btn(self.btn_page_del, "trash", variant="ghost")
         self.btn_page_del.clicked.connect(lambda: self.remove_page(self.current))
         page_btns.addWidget(self.btn_page_up)
         page_btns.addWidget(self.btn_page_down)
         page_btns.addStretch()
         page_btns.addWidget(self.btn_page_del)
-        ll.addLayout(page_btns)
-        split.addWidget(left)
+        ll.addWidget(left_footer)
+        self.main_split.addWidget(self.left_pane)
 
+        # ===== 중앙: 스튜디오 캔버스 =====
         center = QWidget()
+        center.setObjectName("CenterPane")
         cl = QVBoxLayout(center)
         cl.setContentsMargins(0, 0, 0, 0)
-        bar = QHBoxLayout()
-        bar.setContentsMargins(4, 4, 4, 2)
-        self.btn_prev = QPushButton("◀")
-        self.btn_prev.setToolTip("이전 페이지 (PgUp)")
-        self.btn_prev.setFixedWidth(32)
-        self.btn_prev.clicked.connect(lambda: self.goto_page(-1))
-        self.lbl_page = QLabel("- / -")
-        self.lbl_page.setMinimumWidth(56)
-        self.lbl_page.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.btn_next = QPushButton("▶")
-        self.btn_next.setToolTip("다음 페이지 (PgDn)")
-        self.btn_next.setFixedWidth(32)
-        self.btn_next.clicked.connect(lambda: self.goto_page(1))
-        bar.addWidget(self.btn_prev)
-        bar.addWidget(self.lbl_page)
-        bar.addWidget(self.btn_next)
-        bar.addSpacing(12)
+        cl.setSpacing(0)
+
+        canvas_bar = QFrame()
+        canvas_bar.setObjectName("CanvasBar")
+        bar = QHBoxLayout(canvas_bar)
+        bar.setContentsMargins(10, 6, 10, 6)
+        bar.setSpacing(8)
+
+        # 원본 / 분할 / 결과 세그먼트 컨트롤
+        view_seg = QFrame()
+        view_seg.setObjectName("SegmentGroup")
+        vsl = QHBoxLayout(view_seg)
+        vsl.setContentsMargins(2, 2, 2, 2)
+        vsl.setSpacing(2)
         self.btn_orig = QPushButton("원본")
+        self.btn_split = QPushButton("분할")
+        self.btn_split.setToolTip("원본(좌) / 결과(우) 분할 비교 — 중앙 선을 드래그해 비교")
         self.btn_res = QPushButton("결과")
-        self.btn_orig.setToolTip("원본 보기 (Space로 전환)")
-        self.btn_res.setToolTip("번역 결과 보기 (Space로 전환)")
-        for b in (self.btn_orig, self.btn_res):
+        for b in (self.btn_orig, self.btn_split, self.btn_res):
             b.setCheckable(True)
-            b.setMinimumWidth(64)
+            b.setMinimumWidth(52)
+            vsl.addWidget(b)
         self.btn_res.setChecked(True)
         grp = QButtonGroup(self)
         grp.addButton(self.btn_orig)
+        grp.addButton(self.btn_split)
         grp.addButton(self.btn_res)
         grp.buttonClicked.connect(lambda *_: self.refresh_view(keep_view=True))
-        btn_fit = QPushButton("폭 맞춤")
-        btn_fit.setToolTip("이미지를 창 폭에 맞춤")
-        btn_fit.clicked.connect(lambda: self.view.fit_width())
-        btn_100 = QPushButton("100%")
-        btn_100.setToolTip("실제 크기")
-        btn_100.clicked.connect(lambda: self.view.actual_size())
-        self.lbl_zoom = QLabel("")
-        self.lbl_zoom.setObjectName("mutedLabel")
-        self.lbl_zoom.setMinimumWidth(44)
-        bar.addWidget(self.btn_orig)
-        bar.addWidget(self.btn_res)
-        bar.addSpacing(12)
-        bar.addWidget(btn_fit)
-        bar.addWidget(btn_100)
-        bar.addWidget(self.lbl_zoom)
+        bar.addWidget(view_seg)
+
+        # 폭 맞춤 / 세로 맞춤 / 화면 맞춤 세그먼트 컨트롤
+        fit_seg = QFrame()
+        fit_seg.setObjectName("SegmentGroup")
+        fsl = QHBoxLayout(fit_seg)
+        fsl.setContentsMargins(2, 2, 2, 2)
+        fsl.setSpacing(2)
+        self.btn_fit_width = QPushButton("폭 맞춤")
+        self.btn_fit_width.setToolTip("이미지 가로 폭에 맞추기 (Ctrl+2)")
+        self.btn_fit_height = QPushButton("세로 맞춤")
+        self.btn_fit_height.setToolTip("이미지 세로 높이에 맞추기 (Ctrl+3)")
+        self.btn_fit_page = QPushButton("화면 맞춤")
+        self.btn_fit_page.setToolTip("페이지 전체가 화면에 들어오게 맞추기 (Ctrl+0)")
+        self._register_icon_btn(self.btn_fit_width, "fit_width")
+        self._register_icon_btn(self.btn_fit_height, "fit_height")
+        self._register_icon_btn(self.btn_fit_page, "fit_page")
+        for b in (self.btn_fit_width, self.btn_fit_height, self.btn_fit_page):
+            b.setCheckable(True)
+            fsl.addWidget(b)
+        self.btn_fit_width.clicked.connect(lambda: self.view.fit_width())
+        self.btn_fit_height.clicked.connect(lambda: self.view.fit_height())
+        self.btn_fit_page.clicked.connect(lambda: self.view.fit_page())
+        bar.addWidget(fit_seg)
+
+        # 확대/축소 스테퍼
+        zoom_row = QHBoxLayout()
+        zoom_row.setSpacing(2)
+        self.btn_zoom_out = QPushButton()
+        self.btn_zoom_out.setToolTip("축소 (Ctrl+-)")
+        self._register_icon_btn(self.btn_zoom_out, "minus", variant="icon")
+        self.btn_zoom_out.clicked.connect(lambda: self.view.zoom_by(1 / 1.2))
+        self.btn_zoom_pct = QPushButton("100%")
+        self.btn_zoom_pct.setToolTip("클릭하여 실제 크기(100%)로 복원 (Ctrl+1)")
+        self.btn_zoom_pct.setProperty("variant", "ghost")
+        self.btn_zoom_pct.setFixedWidth(56)
+        self.btn_zoom_pct.clicked.connect(lambda: self.view.zoom_reset())
+        self.btn_zoom_in = QPushButton()
+        self.btn_zoom_in.setToolTip("확대 (Ctrl+=)")
+        self._register_icon_btn(self.btn_zoom_in, "plus", variant="icon")
+        self.btn_zoom_in.clicked.connect(lambda: self.view.zoom_by(1.2))
+        zoom_row.addWidget(self.btn_zoom_out)
+        zoom_row.addWidget(self.btn_zoom_pct)
+        zoom_row.addWidget(self.btn_zoom_in)
+        bar.addLayout(zoom_row)
+
         bar.addStretch()
+
+        # 페이지 페이저 (◀ 1 / 12 ▶)
+        pager_row = QHBoxLayout()
+        pager_row.setSpacing(4)
+        self.btn_prev_page = QPushButton()
+        self.btn_prev_page.setToolTip("이전 페이지 (Alt+←)")
+        self._register_icon_btn(self.btn_prev_page, "chevron_left", variant="icon")
+        self.btn_prev_page.clicked.connect(lambda: self.step_page(-1))
+        self.lbl_page_pos = QLabel("0 / 0")
+        self.lbl_page_pos.setObjectName("BadgePill")
+        self.lbl_page_pos.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_page_pos.setMinimumWidth(56)
+        self.btn_next_page = QPushButton()
+        self.btn_next_page.setToolTip("다음 페이지 (Alt+→)")
+        self._register_icon_btn(self.btn_next_page, "chevron_right", variant="icon")
+        self.btn_next_page.clicked.connect(lambda: self.step_page(1))
+        pager_row.addWidget(self.btn_prev_page)
+        pager_row.addWidget(self.lbl_page_pos)
+        pager_row.addWidget(self.btn_next_page)
+        bar.addLayout(pager_row)
+        self.btn_prev = self.btn_prev_page
+        self.btn_next = self.btn_next_page
+        self.lbl_page = self.lbl_page_pos
+
+        cl.addWidget(canvas_bar)
+
+        # 박스 편집 모드 컨텍스트 배너
+        self.edit_banner = QFrame()
+        self.edit_banner.setObjectName("EditBanner")
+        ebl = QHBoxLayout(self.edit_banner)
+        ebl.setContentsMargins(12, 6, 10, 6)
+        ebl.setSpacing(8)
         self.hint = QLabel()
-        self.hint.setObjectName("mutedLabel")
-        bar.addWidget(self.hint)
-        cl.addLayout(bar)
+        self.hint.setWordWrap(False)
+        btn_finish_edit = QPushButton("편집 완료 (B)")
+        btn_finish_edit.setProperty("variant", "primary")
+        btn_finish_edit.clicked.connect(lambda: self.act_edit.trigger())
+        ebl.addWidget(self.hint, 1)
+        ebl.addWidget(btn_finish_edit)
+        self.edit_banner.hide()
+        cl.addWidget(self.edit_banner)
+
+        # 캔버스 스택 (빈 상태 온보딩 드롭존 <-> 이미지 뷰어)
+        self.canvas_stack = QStackedWidget()
+
+        empty_wrap = QWidget()
+        ewl = QVBoxLayout(empty_wrap)
+        ewl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.drop_card = QFrame()
+        self.drop_card.setObjectName("DropCard")
+        self.drop_card.setFixedWidth(440)
+        dcl = QVBoxLayout(self.drop_card)
+        dcl.setContentsMargins(32, 34, 32, 30)
+        dcl.setSpacing(12)
+        dcl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.lbl_drop_icon = QLabel()
+        self.lbl_drop_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dcl.addWidget(self.lbl_drop_icon)
+
+        drop_title = QLabel("만화 이미지나 폴더를 끌어다 놓으세요")
+        drop_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        drop_title.setStyleSheet("font-size: 16px; font-weight: 700;")
+        dcl.addWidget(drop_title)
+
+        drop_sub = QLabel("PNG · JPG · WEBP · BMP 이미지 또는 .mtproj 프로젝트 파일을 지원합니다.")
+        drop_sub.setObjectName("MutedLabel")
+        drop_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        drop_sub.setWordWrap(True)
+        dcl.addWidget(drop_sub)
+
+        dcl.addSpacing(6)
+        drop_btns = QHBoxLayout()
+        drop_btns.setSpacing(8)
+        self.btn_empty_add = QPushButton("이미지 추가")
+        self._register_icon_btn(self.btn_empty_add, "image_add", variant="primary")
+        self.btn_empty_add.clicked.connect(self.add_files)
+        self.btn_empty_folder = QPushButton("폴더 열기")
+        self._register_icon_btn(self.btn_empty_folder, "folder")
+        self.btn_empty_folder.clicked.connect(self.add_folder)
+        self.btn_empty_proj = QPushButton("프로젝트 열기")
+        self._register_icon_btn(self.btn_empty_proj, "open")
+        self.btn_empty_proj.clicked.connect(lambda: self.open_project())
+        drop_btns.addWidget(self.btn_empty_add)
+        drop_btns.addWidget(self.btn_empty_folder)
+        drop_btns.addWidget(self.btn_empty_proj)
+        dcl.addLayout(drop_btns)
+
+        dcl.addSpacing(8)
+        tip_lbl = QLabel("Space 원본/결과 전환 · Ctrl+휠 확대/축소 · B 박스 편집")
+        tip_lbl.setObjectName("MutedLabel")
+        tip_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dcl.addWidget(tip_lbl)
+
+        ewl.addWidget(self.drop_card)
+        self.canvas_stack.addWidget(empty_wrap)
+
         self.view = ImageView()
-        self.view.setAcceptDrops(False)
-        self.view.zoom_changed.connect(lambda z: self.lbl_zoom.setText(f"{z * 100:.0f}%"))
         self.view.box_changed.connect(self.on_box_changed)
         self.view.box_selected.connect(self.on_box_selected)
         self.view.box_drawn.connect(self.on_box_drawn)
-        cl.addWidget(self.view)
-        split.addWidget(center)
+        self.view.zoom_changed.connect(self._on_zoom_changed)
+        self.view.fit_mode_changed.connect(self._on_fit_mode_changed)
+        self.canvas_stack.addWidget(self.view)
 
-        self.right_tabs = QTabWidget()
-        self.right_tabs.setDocumentMode(True)
-        settings_box = QWidget()
-        form = QFormLayout(settings_box)
-        form.setContentsMargins(12, 12, 12, 12)
-        form.setVerticalSpacing(8)
-        adv_box = QWidget()
-        adv = QFormLayout(adv_box)
-        adv.setContentsMargins(12, 12, 12, 12)
-        adv.setVerticalSpacing(8)
-        gl_box = QWidget()
-        gl = QVBoxLayout(gl_box)
-        gl.setContentsMargins(12, 12, 12, 12)
-        key_row = QHBoxLayout()
-        self.ed_key = QLineEdit()
-        self.ed_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ed_key.setPlaceholderText("비우면 GEMINI_API_KEY 환경변수")
-        btn_eye = QPushButton("보기")
-        btn_eye.setCheckable(True)
-        btn_eye.setFixedWidth(48)
-        btn_eye.toggled.connect(
-            lambda on: self.ed_key.setEchoMode(QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password)
-        )
-        key_row.addWidget(self.ed_key)
-        key_row.addWidget(btn_eye)
-        form.addRow("API 키", key_row)
-        self.chk_remember = QCheckBox("이 PC에 API 키 기억하기")
-        self.chk_remember.setToolTip("Windows에서는 DPAPI로 현재 사용자 계정에 암호화해 저장합니다. 공용 PC에서는 GEMINI_API_KEY 환경변수를 권장합니다.")
-        form.addRow("", self.chk_remember)
-        self.cb_model = QComboBox()
-        self.cb_model.setEditable(True)
-        self.cb_model.addItems(MODEL_CHOICES)
-        form.addRow("모델", self.cb_model)
-        self.cb_thinking = QComboBox()
-        for key, label in THINKING_LEVELS.items():
-            self.cb_thinking.addItem(label, key)
-        self.cb_thinking.setToolTip(
-            "Gemini 사고(Thinking) 강도. 사고 토큰도 출력 비용에 합산됩니다.\n"
-            "만화 번역은 '낮음' 또는 '최소'를 권장하며, 미지원 모델은 자동으로 기본값으로 재시도합니다."
-        )
-        form.addRow("사고 강도", self.cb_thinking)
-        self.cb_tier = QComboBox()
-        for key, label in SERVICE_TIERS.items():
-            self.cb_tier.addItem(label, key)
-        self.cb_tier.setToolTip(
-            "API 서비스 티어.\n"
-            "· 표준: 몇 초 내 응답\n"
-            "· Flex: 표준 대비 50% 할인 (문맥·자동 용어집·차단 폴백 유지, 혼잡 시 수 분~15분 지연 가능)"
-        )
-        form.addRow("요금 티어", self.cb_tier)
-        self.cb_mode = QComboBox()
-        for key, label in MODES.items():
-            self.cb_mode.addItem(label, key)
-        self.cb_mode.setToolTip(
-            "자동: 페이지를 통째로 보내 문맥까지 보고 번역, 안전 필터에 막히면 말풍선만 잘라서 재시도\n"
-            "텍스트만: 그림은 보내지 않고 글자 부분만 잘라서 전송 (효과음은 번역 안 됨)"
-        )
-        adv.addRow("전송 방식", self.cb_mode)
-        self.cb_dir = QComboBox()
-        self.cb_dir.addItem("오른쪽 → 왼쪽 (일본 만화)", "rtl")
-        self.cb_dir.addItem("왼쪽 → 오른쪽 (웹툰·영미·중국)", "ltr")
-        form.addRow("읽기 방향", self.cb_dir)
-        self.cb_detector = QComboBox()
-        self.cb_detector.addItem("Gemini가 찾기 (설치 불필요)", "gemini")
-        self.cb_detector.addItem(f"로컬 감지 모델 (더 정확 · {sum(models.MODELS[k]['size_mb'] for k in models.LOCAL_DETECTOR_KEYS)}MB)", "local")
-        self.cb_detector.setToolTip(
-            "로컬 감지 모델: 글자 위치와 글자 픽셀을 PC에서 정확히 찾고, Gemini는 번호 붙은 박스를 보고 번역만 함\n"
-            "→ 박스 어긋남이 줄고 원문이 더 깔끔하게 지워짐. 텍스트만 모드에서도 그림 위 글자를 찾음"
-        )
-        self.cb_detector.activated.connect(self.on_detector_changed)
-        adv.addRow("위치 찾기", self.cb_detector)
-        self.chk_lama = QCheckBox(f"LaMa로 그림 위 글자 지우기 ({models.MODELS['lama']['size_mb']}MB)")
-        self.chk_lama.setToolTip("효과음·그림 위 글자를 지운 자리를 AI로 자연스럽게 복원 (말풍선은 원래대로 배경색 채움)")
-        self.chk_lama.toggled.connect(self.on_lama_toggled)
-        adv.addRow("", self.chk_lama)
-        self.cb_device = QComboBox()
-        self.cb_device.addItem(f"자동 ({models.active_device_label()})", "auto")
-        self.cb_device.addItem("CPU만 사용", "cpu")
-        self.cb_device.setToolTip(
-            "로컬 감지 모델과 LaMa에 사용할 가속 장치.\n"
-            "DirectML(Windows GPU) 또는 CUDA가 설치되어 있으면 자동 가속하며, 오류 시 CPU로 자동 대체합니다."
-        )
-        self.cb_device.activated.connect(self.on_device_changed)
-        adv.addRow("가속 장치", self.cb_device)
-        self.sp_workers = QSpinBox()
-        self.sp_workers.setRange(1, 6)
-        self.sp_workers.setValue(2)
-        self.sp_workers.setSuffix(" 페이지씩")
-        self.sp_workers.setToolTip(
-            "여러 페이지를 동시에 번역합니다. 무료 API는 분당 요청 수 제한이 있어 2~3이 적당 (초과 시 자동으로 기다렸다 재시도)\n"
-            "동시에 돌리면 '앞 페이지 문맥'은 이미 끝난 가장 가까운 앞 페이지를 사용합니다"
-        )
-        adv.addRow("동시 번역", self.sp_workers)
-        font_row = QHBoxLayout()
-        self.ed_font = QLineEdit()
-        self.ed_font.setPlaceholderText("자동 (fonts 폴더 → 맑은 고딕)")
-        self.ed_font.editingFinished.connect(self._on_font_edited)
-        btn_font = QPushButton("찾기")
-        btn_font.setFixedWidth(48)
-        btn_font.clicked.connect(lambda: self._pick_font_into(self.ed_font))
-        font_row.addWidget(self.ed_font)
-        font_row.addWidget(btn_font)
-        adv.addRow("대사 폰트", font_row)
+        cl.addWidget(self.canvas_stack, 1)
+        self.main_split.addWidget(center)
 
-        fn_row = QHBoxLayout()
-        self.ed_font_narration = QLineEdit()
-        self.ed_font_narration.setPlaceholderText("비우면 대사 폰트 사용")
-        self.ed_font_narration.editingFinished.connect(self._on_font_edited)
-        btn_fn = QPushButton("찾기")
-        btn_fn.setFixedWidth(48)
-        btn_fn.clicked.connect(lambda: self._pick_font_into(self.ed_font_narration))
-        fn_row.addWidget(self.ed_font_narration)
-        fn_row.addWidget(btn_fn)
-        adv.addRow("나레이션 폰트", fn_row)
+        # ===== 우측: 3-탭 스튜디오 인스펙터 =====
+        self.right_pane = QWidget()
+        self.right_pane.setObjectName("RightPane")
+        self.right_pane.setMinimumWidth(340)
+        rl = QVBoxLayout(self.right_pane)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
 
-        fs_row = QHBoxLayout()
-        self.ed_font_sfx = QLineEdit()
-        self.ed_font_sfx.setPlaceholderText("비우면 대사 폰트 사용")
-        self.ed_font_sfx.editingFinished.connect(self._on_font_edited)
-        btn_fs = QPushButton("찾기")
-        btn_fs.setFixedWidth(48)
-        btn_fs.clicked.connect(lambda: self._pick_font_into(self.ed_font_sfx))
-        fs_row.addWidget(self.ed_font_sfx)
-        fs_row.addWidget(btn_fs)
-        adv.addRow("효과음 폰트", fs_row)
-        self.chk_sfx = QCheckBox("효과음(그림 위 글자)도 번역")
-        form.addRow("", self.chk_sfx)
-        self.chk_context = QCheckBox("앞 페이지 대사를 문맥으로 함께 보내기")
-        self.chk_context.setChecked(True)
-        form.addRow("", self.chk_context)
-        key_help = QLabel('<a href="https://aistudio.google.com/apikey">API 키 발급받기 (Google AI Studio)</a>')
-        key_help.setOpenExternalLinks(True)
-        form.addRow("", key_help)
-        more = QLabel("전송 방식·로컬 감지 모델·폰트 등은 [고급] 탭에 있습니다.")
-        more.setObjectName("mutedLabel")
-        more.setWordWrap(True)
-        form.addRow("", more)
-        self.ed_glossary = QPlainTextEdit()
-        self.ed_glossary.setPlaceholderText("직접 적는 용어집 (우선 적용)\n예) ルフィ = 루피\n주인공은 반말, 선생님은 존댓말")
-        self.ed_glossary.setMinimumHeight(90)
-        self.ed_glossary.textChanged.connect(self.mark_dirty)
-        lbl_g = QLabel("직접 적는 용어집 · 말투 지시 (자동 수집보다 우선)")
-        lbl_g.setObjectName("sectionLabel")
-        gl.addWidget(lbl_g)
-        gl.addWidget(self.ed_glossary, 1)
-        gl.addSpacing(10)
-        auto_box = QVBoxLayout()
-        self.chk_names = QCheckBox("고유명사 자동 수집 → 다음 페이지에 적용")
-        self.chk_names.setChecked(True)
-        self.ed_auto = QPlainTextEdit()
-        self.ed_auto.setPlaceholderText("번역하면서 등장인물·지명 등이 '원문 = 번역' 형태로 쌓입니다.\n틀린 건 고치거나 지우세요.")
-        self.ed_auto.setMinimumHeight(90)
-        self.ed_auto.textChanged.connect(self.mark_dirty)
-        lbl_a = QLabel("자동 수집된 고유명사")
-        lbl_a.setObjectName("sectionLabel")
-        auto_box.addWidget(lbl_a)
-        auto_box.addWidget(self.chk_names)
-        auto_box.addWidget(self.ed_auto, 1)
-        gl.addLayout(auto_box, 1)
+        self.inspector_tabs = QTabWidget()
+        self.inspector_tabs.setObjectName("InspectorTabs")
+        self.inspector_tabs.setDocumentMode(True)
+        self.right_tabs = self.inspector_tabs
 
-        table_box = QWidget()
-        tl = QVBoxLayout(table_box)
-        tl.setContentsMargins(6, 8, 6, 6)
-        tip = QLabel("더블클릭 수정 · Enter 확정 · Shift+Enter 줄바꿈 · 빨간 줄 = 확인 필요 · 주황 = 번역 비어 있음")
-        tip.setObjectName("mutedLabel")
-        tip.setWordWrap(True)
-        tl.addWidget(tip)
+        # --- 탭 0: 번역문 편집기 ---
+        tab_trans = QWidget()
+        tl = QVBoxLayout(tab_trans)
+        tl.setContentsMargins(10, 10, 10, 10)
+        tl.setSpacing(8)
+
+        search_row = QHBoxLayout()
+        search_row.setSpacing(6)
+        self.ed_table_search = QLineEdit()
+        self.ed_table_search.setPlaceholderText("원문·번역 검색…")
+        self.ed_table_search.setClearButtonEnabled(True)
+        self.ed_table_search.textChanged.connect(self._apply_table_filter)
+        self.btn_table_warn_only = QPushButton("경고만")
+        self.btn_table_warn_only.setCheckable(True)
+        self.btn_table_warn_only.setProperty("variant", "chip")
+        self._register_icon_btn(self.btn_table_warn_only, "warning", variant="warning")
+        self.btn_table_warn_only.toggled.connect(self._apply_table_filter)
+        self.lbl_region_count = QLabel("0개")
+        self.lbl_region_count.setObjectName("BadgePill")
+        search_row.addWidget(self.ed_table_search, 1)
+        search_row.addWidget(self.btn_table_warn_only)
+        search_row.addWidget(self.lbl_region_count)
+        tl.addLayout(search_row)
+
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["#", "종류", "원문", "번역"])
         hh = self.table.horizontalHeader()
@@ -1471,8 +1905,8 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().hide()
         self.table.setAlternatingRowColors(True)
-        self.table.setShowGrid(False)
         self.table.setWordWrap(True)
+        self.table.setShowGrid(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(
@@ -1482,36 +1916,328 @@ class MainWindow(QMainWindow):
         self.table.setItemDelegateForColumn(3, MultilineDelegate(self.table))
         self.table.itemChanged.connect(self.on_item_changed)
         self.table.itemSelectionChanged.connect(self.on_row_selected)
-        tl.addWidget(self.table)
+        tl.addWidget(self.table, 1)
+
+        # 선택 항목 상세 편집 카드
+        self.detail_card = QFrame()
+        self.detail_card.setObjectName("DetailCard")
+        dlay = QVBoxLayout(self.detail_card)
+        dlay.setContentsMargins(10, 9, 10, 10)
+        dlay.setSpacing(6)
+
+        dh = QHBoxLayout()
+        dh.setSpacing(6)
+        self.lbl_detail_idx = QLabel("선택된 항목 없음")
+        self.lbl_detail_idx.setObjectName("SectionTitle")
+        self.cb_detail_kind = QComboBox()
+        self.cb_detail_kind.addItems(list(KINDS.values()))
+        self.cb_detail_kind.setFixedWidth(104)
+        self.cb_detail_kind.setEnabled(False)
+        self.cb_detail_kind.activated.connect(self._on_detail_kind_changed)
+        self.btn_copy_orig = QPushButton("원문 복사")
+        self.btn_copy_orig.setEnabled(False)
+        self._register_icon_btn(self.btn_copy_orig, "copy", variant="ghost")
+        self.btn_copy_orig.clicked.connect(self._copy_selected_orig)
+        dh.addWidget(self.lbl_detail_idx)
+        dh.addStretch()
+        dh.addWidget(self.cb_detail_kind)
+        dh.addWidget(self.btn_copy_orig)
+        dlay.addLayout(dh)
+
+        self.lbl_detail_warn = QLabel()
+        self.lbl_detail_warn.setObjectName("WarnPill")
+        self.lbl_detail_warn.setWordWrap(True)
+        self.lbl_detail_warn.hide()
+        dlay.addWidget(self.lbl_detail_warn)
+
+        self.lbl_detail_orig = QLabel("표에서 항목을 선택하면 여기서 편하게 번역문을 수정할 수 있습니다.")
+        self.lbl_detail_orig.setObjectName("MutedLabel")
+        self.lbl_detail_orig.setWordWrap(True)
+        self.lbl_detail_orig.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        dlay.addWidget(self.lbl_detail_orig)
+
+        self.ed_detail_trans = QPlainTextEdit()
+        self.ed_detail_trans.setPlaceholderText("번역문 입력… (자동으로 이미지에 반영됩니다)")
+        self.ed_detail_trans.setFixedHeight(68)
+        self.ed_detail_trans.setEnabled(False)
+        self.ed_detail_trans.textChanged.connect(self._on_detail_trans_changed)
+        dlay.addWidget(self.ed_detail_trans)
+        tl.addWidget(self.detail_card)
+
         row_btns = QHBoxLayout()
-        self.btn_del = QPushButton("선택 항목 삭제 (Del)")
+        row_btns.setSpacing(6)
+        self.btn_del = QPushButton("삭제 (Del)")
+        self._register_icon_btn(self.btn_del, "trash", variant="danger")
         self.btn_del.clicked.connect(self.delete_region)
         self.btn_rerender = QPushButton("다시 그리기")
+        self._register_icon_btn(self.btn_rerender, "refresh")
         self.btn_rerender.clicked.connect(self.rerender_current)
         row_btns.addWidget(self.btn_del)
         row_btns.addStretch()
         row_btns.addWidget(self.btn_rerender)
         tl.addLayout(row_btns)
+        self.inspector_tabs.addTab(tab_trans, "번역문")
 
-        self.right_tabs.addTab(table_box, "번역문")
-        self.right_tabs.addTab(settings_box, "기본 설정")
-        self.right_tabs.addTab(adv_box, "고급")
-        self.right_tabs.addTab(gl_box, "용어집")
-        self.right_tabs.setTabToolTip(1, "API 키 · 모델 · 읽기 방향")
-        self.right_tabs.setTabToolTip(2, "전송 방식 · 위치 찾기 · LaMa · 가속 장치 · 동시 번역 · 폰트")
-        self.right_tabs.setTabToolTip(3, "직접 적는 용어집 · 자동 수집 고유명사")
-        split.addWidget(self.right_tabs)
+        # --- 탭 1: 설정 (스크롤 가능, 카드 그룹화) ---
+        tab_settings_scroll = QScrollArea()
+        tab_settings_scroll.setWidgetResizable(True)
+        tab_settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        tab_settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        settings_container = QWidget()
+        settings_container.setMinimumWidth(0)
+        sl = QVBoxLayout(settings_container)
+        sl.setContentsMargins(10, 10, 10, 14)
+        sl.setSpacing(10)
 
-        split.setSizes([220, 820, 520])
-        split.setStretchFactor(1, 1)
-        self.setCentralWidget(split)
+        def _fit_combo(cb: QComboBox):
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(8)
+            cb.setMinimumWidth(80)
+            cb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
+        # 카드 1: AI 모델 & API
+        c_api, c_api_lay = self._make_card("AI 모델 & API")
+        form_api = QFormLayout()
+        form_api.setSpacing(8)
+        form_api.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form_api.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        key_row = QHBoxLayout()
+        key_row.setSpacing(4)
+        self.ed_key = QLineEdit()
+        self.ed_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_key.setPlaceholderText("비우면 GEMINI_API_KEY 환경변수")
+        self.btn_eye = QPushButton()
+        self.btn_eye.setCheckable(True)
+        self.btn_eye.setFixedWidth(34)
+        self.btn_eye.setToolTip("API 키 표시 / 숨기기")
+        self._register_icon_btn(self.btn_eye, "eye", variant="icon")
+        self.btn_eye.toggled.connect(self._on_eye_toggled)
+        key_row.addWidget(self.ed_key, 1)
+        key_row.addWidget(self.btn_eye)
+        form_api.addRow("API 키", key_row)
+
+        self.chk_remember = QCheckBox("이 PC에 API 키 기억하기")
+        self.chk_remember.setToolTip(
+            "Windows에서는 DPAPI로 현재 사용자 계정에 암호화해 저장합니다. 공용 PC에서는 GEMINI_API_KEY 환경변수를 권장합니다."
+        )
+        form_api.addRow("", self.chk_remember)
+
+        key_help = QLabel('<a href="https://aistudio.google.com/apikey">API 키 발급받기 (Google AI Studio)</a>')
+        key_help.setOpenExternalLinks(True)
+        form_api.addRow("", key_help)
+
+        self.cb_model = QComboBox()
+        self.cb_model.setEditable(True)
+        self.cb_model.addItems(MODEL_CHOICES)
+        _fit_combo(self.cb_model)
+        self.cb_model.currentTextChanged.connect(lambda *_: self._update_status_pills())
+        form_api.addRow("모델", self.cb_model)
+
+        self.cb_thinking = QComboBox()
+        for key, label in THINKING_LEVELS.items():
+            self.cb_thinking.addItem(label, key)
+        _fit_combo(self.cb_thinking)
+        self.cb_thinking.setToolTip(
+            "Gemini 사고(Thinking) 강도. 사고 토큰도 출력 비용에 합산됩니다.\n"
+            "만화 번역은 '낮음' 또는 '최소'를 권장하며, 미지원 모델은 자동으로 기본값으로 재시도합니다."
+        )
+        form_api.addRow("사고 강도", self.cb_thinking)
+
+        self.cb_tier = QComboBox()
+        for key, label in SERVICE_TIERS.items():
+            self.cb_tier.addItem(label, key)
+        _fit_combo(self.cb_tier)
+        self.cb_tier.setToolTip(
+            "API 서비스 티어.\n"
+            "· 표준: 몇 초 내 응답\n"
+            "· Flex: 표준 대비 50% 할인 (문맥·자동 용어집·차단 폴백 유지, 혼잡 시 수 분~15분 지연 가능)"
+        )
+        self.cb_tier.currentIndexChanged.connect(lambda *_: self._update_status_pills())
+        form_api.addRow("요금 티어", self.cb_tier)
+        c_api_lay.addLayout(form_api)
+        sl.addWidget(c_api)
+
+        # 카드 2: 번역 & 감지 엔진
+        c_eng, c_eng_lay = self._make_card("번역 & 감지 엔진")
+        form_eng = QFormLayout()
+        form_eng.setSpacing(8)
+        form_eng.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form_eng.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.cb_mode = QComboBox()
+        for key, label in MODES.items():
+            self.cb_mode.addItem(label, key)
+        _fit_combo(self.cb_mode)
+        self.cb_mode.setToolTip(
+            "자동: 페이지를 통째로 보내 문맥까지 보고 번역, 안전 필터에 막히면 말풍선만 잘라서 재시도\n"
+            "텍스트만: 그림은 보내지 않고 글자 부분만 잘라서 전송 (효과음은 번역 안 됨)"
+        )
+        form_eng.addRow("전송 방식", self.cb_mode)
+
+        self.cb_dir = QComboBox()
+        self.cb_dir.addItem("오른쪽 → 왼쪽 (일본 만화)", "rtl")
+        self.cb_dir.addItem("왼쪽 → 오른쪽 (웹툰·영미·중국)", "ltr")
+        _fit_combo(self.cb_dir)
+        form_eng.addRow("읽기 방향", self.cb_dir)
+
+        self.cb_detector = QComboBox()
+        self.cb_detector.addItem("Gemini가 찾기 (설치 불필요)", "gemini")
+        self.cb_detector.addItem(
+            f"로컬 감지 모델 (더 정확 · {sum(models.MODELS[k]['size_mb'] for k in models.LOCAL_DETECTOR_KEYS)}MB)",
+            "local",
+        )
+        _fit_combo(self.cb_detector)
+        self.cb_detector.setToolTip(
+            "로컬 감지 모델: 글자 위치와 글자 픽셀을 PC에서 정확히 찾고, Gemini는 번호 붙은 박스를 보고 번역만 함\n"
+            "→ 박스 어긋남이 줄고 원문이 더 깔끔하게 지워짐. 텍스트만 모드에서도 그림 위 글자를 찾음"
+        )
+        self.cb_detector.activated.connect(self.on_detector_changed)
+        form_eng.addRow("위치 찾기", self.cb_detector)
+
+        self.chk_lama = QCheckBox(f"LaMa로 그림 위 글자 지우기 ({models.MODELS['lama']['size_mb']}MB)")
+        self.chk_lama.setToolTip("효과음·그림 위 글자를 지운 자리를 AI로 자연스럽게 복원 (말풍선은 원래대로 배경색 채움)")
+        self.chk_lama.toggled.connect(self.on_lama_toggled)
+        form_eng.addRow("", self.chk_lama)
+
+        self.cb_device = QComboBox()
+        self.cb_device.addItem(f"자동 ({models.active_device_label()})", "auto")
+        self.cb_device.addItem("CPU만 사용", "cpu")
+        _fit_combo(self.cb_device)
+        self.cb_device.setToolTip(
+            "로컬 감지 모델과 LaMa에 사용할 가속 장치.\n"
+            "DirectML(Windows GPU) 또는 CUDA가 설치되어 있으면 자동 가속하며, 오류 시 CPU로 자동 대체합니다."
+        )
+        self.cb_device.activated.connect(self.on_device_changed)
+        form_eng.addRow("가속 장치", self.cb_device)
+
+        self.sp_workers = QSpinBox()
+        self.sp_workers.setRange(1, 6)
+        self.sp_workers.setValue(2)
+        self.sp_workers.setSuffix(" 페이지씩")
+        self.sp_workers.setToolTip(
+            "여러 페이지를 동시에 번역합니다. 무료 API는 분당 요청 수 제한이 있어 2~3이 적당 (초과 시 자동으로 기다렸다 재시도)\n"
+            "동시에 돌리면 '앞 페이지 문맥'은 이미 끝난 가장 가까운 앞 페이지를 사용합니다"
+        )
+        form_eng.addRow("동시 번역", self.sp_workers)
+
+        self.chk_sfx = QCheckBox("효과음(그림 위 글자)도 번역")
+        form_eng.addRow("", self.chk_sfx)
+
+        self.chk_context = QCheckBox("앞 페이지 대사를 문맥으로 함께 보내기")
+        self.chk_context.setChecked(True)
+        form_eng.addRow("", self.chk_context)
+        c_eng_lay.addLayout(form_eng)
+        sl.addWidget(c_eng)
+
+        # 카드 3: 식자 & 폰트
+        c_font, c_font_lay = self._make_card("식자 & 폰트")
+        form_font = QFormLayout()
+        form_font.setSpacing(8)
+        form_font.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form_font.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        font_row = QHBoxLayout()
+        font_row.setSpacing(4)
+        self.ed_font = QLineEdit()
+        self.ed_font.setPlaceholderText("자동 (fonts 폴더 → 맑은 고딕)")
+        self.ed_font.setClearButtonEnabled(True)
+        self.ed_font.editingFinished.connect(self._on_font_edited)
+        btn_font = QPushButton("찾기")
+        btn_font.setFixedWidth(48)
+        btn_font.clicked.connect(lambda: self._pick_font_into(self.ed_font))
+        font_row.addWidget(self.ed_font, 1)
+        font_row.addWidget(btn_font)
+        form_font.addRow("대사 폰트", font_row)
+
+        fn_row = QHBoxLayout()
+        fn_row.setSpacing(4)
+        self.ed_font_narration = QLineEdit()
+        self.ed_font_narration.setPlaceholderText("비우면 대사 폰트 사용")
+        self.ed_font_narration.setClearButtonEnabled(True)
+        self.ed_font_narration.editingFinished.connect(self._on_font_edited)
+        btn_fn = QPushButton("찾기")
+        btn_fn.setFixedWidth(48)
+        btn_fn.clicked.connect(lambda: self._pick_font_into(self.ed_font_narration))
+        fn_row.addWidget(self.ed_font_narration, 1)
+        fn_row.addWidget(btn_fn)
+        form_font.addRow("나레이션 폰트", fn_row)
+
+        fs_row = QHBoxLayout()
+        fs_row.setSpacing(4)
+        self.ed_font_sfx = QLineEdit()
+        self.ed_font_sfx.setPlaceholderText("비우면 대사 폰트 사용")
+        self.ed_font_sfx.setClearButtonEnabled(True)
+        self.ed_font_sfx.editingFinished.connect(self._on_font_edited)
+        btn_fs = QPushButton("찾기")
+        btn_fs.setFixedWidth(48)
+        btn_fs.clicked.connect(lambda: self._pick_font_into(self.ed_font_sfx))
+        fs_row.addWidget(self.ed_font_sfx, 1)
+        fs_row.addWidget(btn_fs)
+        form_font.addRow("효과음 폰트", fs_row)
+        c_font_lay.addLayout(form_font)
+        sl.addWidget(c_font)
+
+        sl.addStretch()
+        tab_settings_scroll.setWidget(settings_container)
+        self.inspector_tabs.addTab(tab_settings_scroll, "설정")
+
+        # --- 탭 2: 용어집 ---
+        tab_gloss = QWidget()
+        gl = QVBoxLayout(tab_gloss)
+        gl.setContentsMargins(10, 10, 10, 10)
+        gl.setSpacing(10)
+
+        c_ug, c_ug_lay = self._make_card(
+            "수동 용어집 (우선 적용)",
+            "등장인물·기술명·말투 지침을 적으면 모든 페이지 번역에 최우선 반영됩니다.",
+        )
+        self.ed_glossary = QPlainTextEdit()
+        self.ed_glossary.setPlaceholderText("예)\nルフィ = 루피\n주인공은 반말, 선생님은 존댓말")
+        self.ed_glossary.textChanged.connect(self.mark_dirty)
+        c_ug_lay.addWidget(self.ed_glossary, 1)
+        gl.addWidget(c_ug, 1)
+
+        c_ag, c_ag_lay = self._make_card("자동 수집 고유명사")
+        auto_top = QHBoxLayout()
+        auto_top.setSpacing(6)
+        self.chk_names = QCheckBox("고유명사 자동 수집 → 다음 페이지에 적용")
+        self.chk_names.setChecked(True)
+        auto_top.addWidget(self.chk_names, 1)
+        c_ag_lay.addLayout(auto_top)
+
+        self.ed_auto = QPlainTextEdit()
+        self.ed_auto.setPlaceholderText("번역하면서 등장인물·지명 등이 '원문 = 번역' 형태로 쌓입니다.\n틀린 건 고치거나 지우세요.")
+        self.ed_auto.textChanged.connect(self.mark_dirty)
+        c_ag_lay.addWidget(self.ed_auto, 1)
+
+        auto_btns = QHBoxLayout()
+        btn_promote = QPushButton("수동 용어집으로 합치기")
+        btn_promote.setProperty("variant", "ghost")
+        btn_promote.clicked.connect(self._promote_auto_glossary)
+        btn_clear_auto = QPushButton("자동 용어 비우기")
+        btn_clear_auto.setProperty("variant", "ghost")
+        btn_clear_auto.clicked.connect(lambda: self.ed_auto.clear())
+        auto_btns.addWidget(btn_promote)
+        auto_btns.addStretch()
+        auto_btns.addWidget(btn_clear_auto)
+        c_ag_lay.addLayout(auto_btns)
+        gl.addWidget(c_ag, 1)
+
+        self.inspector_tabs.addTab(tab_gloss, "용어집")
+
+        rl.addWidget(self.inspector_tabs, 1)
+        self.main_split.addWidget(self.right_pane)
+
+        self.main_split.setSizes([240, 880, 440])
+        self.main_split.setStretchFactor(1, 1)
+        self.setCentralWidget(self.main_split)
+
+        # 위젯 범위 단축키 (텍스트 입력 방해 방지)
         self._shortcuts: list[QShortcut] = []
-        for w in (self.view, self.page_list, self.btn_orig, self.btn_res):
+        for w in (self.view, self.page_list, self.btn_orig, self.btn_split, self.btn_res):
             sc = QShortcut(QKeySequence(Qt.Key.Key_Space), w, context=Qt.ShortcutContext.WidgetShortcut)
             sc.activated.connect(self.toggle_view)
             self._shortcuts.append(sc)
-        for w in (self.view, self.page_list, self.table, self.btn_orig, self.btn_res):
+        for w in (self.view, self.page_list, self.table, self.btn_orig, self.btn_split, self.btn_res):
             sc = QShortcut(QKeySequence(Qt.Key.Key_B), w, context=Qt.ShortcutContext.WidgetShortcut)
             sc.activated.connect(self.act_edit.trigger)
             self._shortcuts.append(sc)
@@ -1540,20 +2266,202 @@ class MainWindow(QMainWindow):
 
     def _build_statusbar(self):
         self.progress = QProgressBar()
-        self.progress.setMaximumWidth(260)
+        self.progress.setMaximumWidth(220)
         self.progress.hide()
-        self.statusBar().addPermanentWidget(self.progress)
-        self.statusBar().showMessage("이미지를 창에 끌어다 놓거나 [이미지 추가]를 누르세요.")
+
+        self.lbl_status_usage = QLabel("")
+        self.lbl_status_usage.setObjectName("StatusPill")
+        self.lbl_status_usage.hide()
+
+        self.lbl_status_model = QLabel("")
+        self.lbl_status_model.setObjectName("StatusPill")
+
+        self.lbl_status_img = QLabel("이미지 없음")
+        self.lbl_status_img.setObjectName("StatusPill")
+
+        sb = self.statusBar()
+        sb.addPermanentWidget(self.progress)
+        sb.addPermanentWidget(self.lbl_status_usage)
+        sb.addPermanentWidget(self.lbl_status_model)
+        sb.addPermanentWidget(self.lbl_status_img)
+        sb.showMessage("이미지를 창에 끌어다 놓거나 [이미지 추가]를 누르세요.")
+
+    # ===== 테마 & 패널 토글 ==================================================
+    def set_theme(self, theme: str):
+        self._theme = "light" if theme == "light" else "dark"
+        self.apply_theme(self._theme)
+        self.settings.setValue("theme", self._theme)
+
+    def toggle_theme(self):
+        self.set_theme("light" if self._theme == "dark" else "dark")
+
+    def apply_theme(self, theme: str):
+        t = ui_style.get_tokens(theme)
+        app = QApplication.instance()
+        if app is not None:
+            app.setPalette(ui_style.build_palette(theme))
+            app.setStyleSheet(ui_style.build_stylesheet(theme))
+        else:
+            self.setPalette(ui_style.build_palette(theme))
+            self.setStyleSheet(ui_style.build_stylesheet(theme))
+        ui_style.apply_windows_titlebar_theme(self, dark=(theme == "dark"))
+        self.view.set_canvas_theme(theme)
+
+        self.act_theme_dark.setChecked(theme == "dark")
+        self.act_theme_light.setChecked(theme == "light")
+
+        # 툴바 액션 및 버튼 아이콘을 테마 색상에 맞춰 갱신
+        for act, icon_name, variant in self._tb_actions:
+            color = "#FFFFFF" if variant in ("primary", "success") else (t["danger"] if variant == "danger" else t["text"])
+            act.setIcon(ui_style.make_icon(icon_name, color, 15))
+        for btn, icon_name, variant in self._themed_buttons:
+            actual_icon = ("sun" if theme == "dark" else "moon") if btn is self.btn_theme_toggle else icon_name
+            if btn is self.btn_eye:
+                actual_icon = "eye_off" if btn.isChecked() else "eye"
+            if btn in (self.btn_fit_width, self.btn_fit_height, self.btn_fit_page):
+                color = "#FFFFFF" if (btn.isChecked() and btn.isEnabled()) else (t["text_secondary"] if btn.isEnabled() else t["text_muted"])
+            elif variant == "warning":
+                color = t["warning"]
+            else:
+                color = "#FFFFFF" if variant in ("primary", "success") else (t["danger"] if variant == "danger" else t["text"])
+            btn.setIcon(ui_style.make_icon(actual_icon, color, 15))
+
+        self.lbl_drop_icon.setPixmap(ui_style.make_icon("upload_box", t["accent"], 44).pixmap(44, 44))
+        for i in range(len(self.pages)):
+            self._update_list_item(i)
+        self._refresh_table_theme_colors()
+
+    def _toggle_left_pane(self):
+        self.left_pane.setVisible(self.act_toggle_left.isChecked())
+
+    def _toggle_right_pane(self):
+        self.right_pane.setVisible(self.act_toggle_right.isChecked())
+
+    def _on_eye_toggled(self, on: bool):
+        self.ed_key.setEchoMode(QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password)
+        t = ui_style.get_tokens(self._theme)
+        self.btn_eye.setIcon(ui_style.make_icon("eye_off" if on else "eye", t["text"], 15))
+
+    def _on_zoom_changed(self, scale: float):
+        pct = max(1, round(scale * 100))
+        self.btn_zoom_pct.setText(f"{pct}%")
+        self._update_status_pills()
+
+    def _refresh_fit_icons(self):
+        t = ui_style.get_tokens(self._theme)
+        for btn, icon_name in (
+            (self.btn_fit_width, "fit_width"),
+            (self.btn_fit_height, "fit_height"),
+            (self.btn_fit_page, "fit_page"),
+        ):
+            color = "#FFFFFF" if (btn.isChecked() and btn.isEnabled()) else (t["text_secondary"] if btn.isEnabled() else t["text_muted"])
+            btn.setIcon(ui_style.make_icon(icon_name, color, 15))
+
+    def _on_fit_mode_changed(self, mode: str):
+        self.btn_fit_width.setChecked(mode == "width")
+        self.btn_fit_height.setChecked(mode == "height")
+        self.btn_fit_page.setChecked(mode == "page")
+        self._refresh_fit_icons()
+
+    def _update_status_pills(self):
+        model_name = self.cb_model.currentText().strip() or DEFAULT_MODEL
+        tier_label = "Flex" if self.cb_tier.currentData() == "flex" else "표준"
+        dev_label = models.active_device_label()
+        self.lbl_status_model.setText(f"{model_name} · {tier_label} · {dev_label}")
+
+        page = self.page()
+        if page is not None:
+            w, h = page.size
+            pct = max(1, round(self.view.current_zoom() * 100))
+            self.lbl_status_img.setText(f"{w}×{h} px · {pct}%")
+        else:
+            self.lbl_status_img.setText("이미지 없음")
+
+    def _update_page_summary(self):
+        total = len(self.pages)
+        done = sum(1 for p in self.pages if p.status == Page.DONE)
+        warns = sum(sum(1 for r in p.regions if r.warn) for p in self.pages)
+        fails = sum(1 for p in self.pages if p.status == Page.FAILED)
+        if total == 0:
+            self.lbl_page_summary.setText("0장")
+            self.lbl_page_pos.setText("0 / 0")
+        else:
+            self.lbl_page_summary.setText(f"{done} / {total} 완료")
+            cur_num = self.current + 1 if 0 <= self.current < total else 0
+            self.lbl_page_pos.setText(f"{cur_num} / {total}")
+        issues = warns + fails
+        if issues > 0:
+            self.lbl_page_warns.setText(f"주의 {issues}")
+            self.lbl_page_warns.show()
+        else:
+            self.lbl_page_warns.hide()
+        self.canvas_stack.setCurrentIndex(1 if total > 0 else 0)
+
+    def _set_page_filter(self, key: str):
+        self._page_filter = key
+        self._apply_page_filter()
+
+    def _apply_page_filter(self):
+        for i, p in enumerate(self.pages):
+            item = self.page_list.item(i)
+            if item is None:
+                continue
+            if self._page_filter == "all":
+                show = True
+            elif self._page_filter == "wait":
+                show = p.status in (Page.WAIT, Page.RUNNING, Page.SCANNED)
+            elif self._page_filter == "done":
+                show = p.status == Page.DONE
+            else:  # issue
+                show = p.status == Page.FAILED or any(r.warn for r in p.regions)
+            item.setHidden(not show)
+
+    def step_page(self, delta: int):
+        if not self.pages:
+            return
+        idx = self.current + delta
+        while 0 <= idx < len(self.pages):
+            it = self.page_list.item(idx)
+            if it is not None and not it.isHidden():
+                self.page_list.setCurrentRow(idx)
+                return
+            idx += 1 if delta > 0 else -1
+
+    def goto_page(self, step: int):
+        self.step_page(step)
+
+    def _promote_auto_glossary(self):
+        auto_text = self.ed_auto.toPlainText().strip()
+        if not auto_text:
+            return
+        user_map = parse_glossary(self.ed_glossary.toPlainText())
+        auto_map = parse_glossary(auto_text)
+        added = [f"{k} = {v}" for k, v in auto_map.items() if k not in user_map]
+        if added:
+            cur = self.ed_glossary.toPlainText().rstrip()
+            self.ed_glossary.setPlainText((cur + "\n" if cur else "") + "\n".join(added))
+            self.statusBar().showMessage(f"자동 용어 {len(added)}개를 수동 용어집에 합쳤습니다.", 4000)
 
     def _update_hint(self):
         if self.act_edit.isChecked():
-            self.hint.setText("빈 곳 드래그: 새 박스 · 박스 드래그: 이동 · 가장자리: 크기 · Del: 삭제 · 휠클릭 드래그: 이동")
+            self.hint.setText("박스 편집 모드  ·  빈 곳 드래그: 새 박스  ·  박스 드래그: 이동  ·  모서리/가장자리: 크기 조절  ·  Del: 삭제  ·  휠클릭: 이동")
+            self.edit_banner.show()
         else:
             self.hint.setText("Space: 원본/결과 전환 · Ctrl+휠: 확대 · B: 박스 편집")
+            self.edit_banner.hide()
 
     # ===== 설정 =============================================================
     def _load_settings(self):
         s = self.settings
+        theme = s.value("theme", "dark")
+        self._theme = "light" if theme == "light" else "dark"
+        fit_mode = s.value("view_fit_mode", "height")
+        if fit_mode not in ("width", "height", "page"):
+            fit_mode = "height"
+        self.view._last_fit_mode = fit_mode
+        self.view.fit_mode = fit_mode
+        self._on_fit_mode_changed(fit_mode)
+
         self.cb_model.setCurrentText(s.value("model", DEFAULT_MODEL))
         self.cb_thinking.setCurrentIndex(max(0, self.cb_thinking.findData(s.value("thinking_level", "low"))))
         self.cb_tier.setCurrentIndex(max(0, self.cb_tier.findData(s.value("service_tier", "standard"))))
@@ -1586,6 +2494,8 @@ class MainWindow(QMainWindow):
 
     def _save_settings(self):
         s = self.settings
+        s.setValue("theme", self._theme)
+        s.setValue("view_fit_mode", self.view._last_fit_mode)
         s.setValue("model", self.cb_model.currentText())
         s.setValue("thinking_level", self.cb_thinking.currentData() or "auto")
         s.setValue("service_tier", self.cb_tier.currentData() or "standard")
@@ -1934,6 +2844,8 @@ class MainWindow(QMainWindow):
         self.current = -1
         self.view.set_image(None)
         self.fill_table()
+        self._update_page_summary()
+        self._update_status_pills()
         self._update_buttons()
 
     def _on_page_list_menu(self, pos):
@@ -2011,32 +2923,41 @@ class MainWindow(QMainWindow):
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
             e.acceptProposedAction()
-            self.view.set_drop_hover(True)
+            t = ui_style.get_tokens(self._theme)
+            self.drop_card.setStyleSheet(
+                f"QFrame#DropCard {{ background-color: {t['accent_soft']}; border: 2px dashed {t['accent']}; border-radius: 14px; }}"
+            )
 
     def dragLeaveEvent(self, e):
-        self.view.set_drop_hover(False)
+        self.drop_card.setStyleSheet("")
+        super().dragLeaveEvent(e)
 
     def dropEvent(self, e):
-        self.view.set_drop_hover(False)
+        self.drop_card.setStyleSheet("")
         self.add_paths([u.toLocalFile() for u in e.mimeData().urls()])
-
-    def goto_page(self, step: int):
-        row = self.current + step
-        if 0 <= row < len(self.pages):
-            self.page_list.setCurrentRow(row)
 
     def _update_list_item(self, idx: int):
         page = self.pages[idx]
         item = self.page_list.item(idx)
-        mark = {Page.WAIT: "○", Page.RUNNING: "…", Page.DONE: "✓", Page.FAILED: "✗", Page.SCANNED: "□"}.get(page.status, "○")
+        if item is None:
+            return
+        mark = {Page.WAIT: "○", Page.RUNNING: "◌", Page.DONE: "✓", Page.FAILED: "✗", Page.SCANNED: "□"}.get(page.status, "○")
         extra = f" · {len(page.regions)}개" if page.regions else ""
         n_warn = sum(1 for r in page.regions if r.warn)
         if n_warn:
-            extra += f" · ⚠{n_warn}"
+            extra += f" · 주의 {n_warn}"
         item.setText(f"{idx + 1}. {page.name}\n{mark} {page.status}{extra}")
         item.setToolTip(page.error or page.path)
-        color = {Page.DONE: QColor(40, 150, 70), Page.FAILED: QColor(200, 50, 50), Page.SCANNED: QColor(47, 111, 223)}.get(page.status)
-        item.setForeground(color if color else self.palette().text().color())
+        t = ui_style.get_tokens(self._theme)
+        color_hex = {
+            Page.DONE: t["success"],
+            Page.FAILED: t["danger"],
+            Page.RUNNING: t["accent"],
+            Page.SCANNED: t["accent"],
+        }.get(page.status, t["text"])
+        item.setForeground(QColor(color_hex))
+        self._apply_page_filter()
+        self._update_page_summary()
 
     def select_page(self, row: int):
         prev = self.page()
@@ -2048,6 +2969,8 @@ class MainWindow(QMainWindow):
             cur._pinned = True
         self.refresh_view()
         self.fill_table()
+        self._update_page_summary()
+        self._update_status_pills()
         self._update_buttons()
 
     def page(self) -> Page | None:
@@ -2122,13 +3045,18 @@ class MainWindow(QMainWindow):
             return
         if self.act_edit.isChecked():
             if mode == "load":
+                self.view.set_compare_mode(False)
                 self.view.set_qimage(qimg, keep_view=keep_view)
                 self.view.show_boxes(page.regions, self._selected_row())
             return
         if self.btn_orig.isChecked() and mode == "render":
             return
         self._refresh_warn_marks()
-        self.view.set_qimage(qimg, keep_view=keep_view)
+        split_on = self.btn_split.isChecked() and page.has_output and mode == "render" and page._image is not None
+        self.view.compare_mode = split_on
+        orig_qimg = pil_to_qimage(page._image) if split_on else None
+        self.view.set_qimage(qimg, keep_view=keep_view, orig_qimg=orig_qimg)
+        self._update_status_pills()
         self.on_row_selected()
 
     def _on_render_failed(self, gen: int, page: Page, msg: str):
@@ -2148,11 +3076,16 @@ class MainWindow(QMainWindow):
         if not page:
             self._render_gen += 1
             self._render_pending = None
+            self.view.set_compare_mode(False)
             self.view.set_image(None)
+            self._update_status_pills()
             return
         if self.act_edit.isChecked() or page.status == Page.SCANNED:
             # 편집 중·1차 스캔 직후에는 원문 위치가 보이도록 원본 위에 박스 표시
+            self.view.set_compare_mode(False)
             if page._image is not None:
+                self._render_gen += 1
+                self._render_pending = None
                 self.view.set_image(page._image, keep_view=keep_view)
                 self.view.show_boxes(page.regions, self._selected_row())
             else:
@@ -2160,23 +3093,36 @@ class MainWindow(QMainWindow):
                 if page.thumb is not None:
                     self.view.set_image(page.thumb, keep_view=False)
                 self._request_view_load(page, do_render=False, keep_view=keep_view)
+            self._update_status_pills()
             return
         self.view.clear_boxes()
-        if self.btn_res.isChecked() and page.has_output:
+        wants_result = (self.btn_res.isChecked() or self.btn_split.isChecked()) and page.has_output
+        if wants_result:
+            split_on = self.btn_split.isChecked()
             if page.result is not None:
+                self._render_gen += 1
+                self._render_pending = None
                 self._refresh_warn_marks()
-                self.view.set_image(page.result, keep_view=keep_view)
+                orig_img = page.image if split_on else None
+                self.view.compare_mode = split_on
+                self.view.set_image(page.result, keep_view=keep_view, orig_img=orig_img)
+                self._update_status_pills()
                 self.on_row_selected()
             else:
+                self.view.set_compare_mode(False)
                 if page._image is not None:
                     self.view.set_image(page._image, keep_view=keep_view)
                 elif page.thumb is not None:
                     self.view.set_image(page.thumb, keep_view=False)
                 self._request_view_load(page, do_render=True, keep_view=keep_view)
             return
+        self.view.set_compare_mode(False)
         if page._image is not None:
+            self._render_gen += 1
+            self._render_pending = None
             self._refresh_warn_marks()
             self.view.set_image(page._image, keep_view=keep_view)
+            self._update_status_pills()
             self.on_row_selected()
         else:
             if page.thumb is not None:
@@ -2184,13 +3130,14 @@ class MainWindow(QMainWindow):
             self._request_view_load(page, do_render=False, keep_view=keep_view)
 
     def toggle_view(self):
-        (self.btn_orig if self.btn_res.isChecked() else self.btn_res).setChecked(True)
+        (self.btn_orig if not self.btn_orig.isChecked() else self.btn_res).setChecked(True)
         self.refresh_view(keep_view=True)
 
     def toggle_edit_mode(self):
         on = self.act_edit.isChecked()
         self.view.set_edit_mode(on)
         self.btn_orig.setEnabled(not on)
+        self.btn_split.setEnabled(not on and bool(self.page() and self.page().has_output))
         self.btn_res.setEnabled(not on)
         self._update_hint()
         if not on:
@@ -2198,15 +3145,145 @@ class MainWindow(QMainWindow):
         self.refresh_view(keep_view=True)
 
     # ===== 번역 표 ===========================================================
+    def _empty_cell_bg(self) -> QColor:
+        return QColor(ui_style.get_tokens(self._theme)["warning_soft"])
+
+    def _warn_cell_bg(self) -> QColor:
+        return QColor(ui_style.get_tokens(self._theme)["danger_soft"])
+
+    def _refresh_table_theme_colors(self):
+        page = self.page()
+        if not page:
+            return
+        was = self._filling_table
+        self._filling_table = True
+        empty_bg = self._empty_cell_bg()
+        for i, r in enumerate(page.regions[: self.table.rowCount()]):
+            it_tr = self.table.item(i, 3)
+            if it_tr is not None:
+                it_tr.setBackground(QColor(0, 0, 0, 0) if r.translation.strip() else empty_bg)
+            self._mark_warn_row(i, r)
+        self._filling_table = was
+
+    def _apply_table_filter(self, *_):
+        page = self.page()
+        q = self.ed_table_search.text().strip().lower()
+        warn_only = self.btn_table_warn_only.isChecked()
+        shown = 0
+        total = len(page.regions) if page else 0
+        for row in range(self.table.rowCount()):
+            r = page.regions[row] if page and row < len(page.regions) else None
+            hide = False
+            if r is not None:
+                if warn_only and not r.warn:
+                    hide = True
+                elif q and q not in r.original.lower() and q not in r.translation.lower() and q not in KINDS.get(r.kind, "").lower():
+                    hide = True
+            self.table.setRowHidden(row, hide)
+            if not hide:
+                shown += 1
+        if total == 0:
+            self.lbl_region_count.setText("0개")
+        elif shown == total:
+            self.lbl_region_count.setText(f"{total}개")
+        else:
+            self.lbl_region_count.setText(f"{shown}/{total}개")
+
     def _selected_row(self) -> int:
         sm = self.table.selectionModel()
         rows = sm.selectedRows() if sm else []
         return rows[0].row() if rows else -1
 
+    def _sync_detail_panel(self):
+        page = self.page()
+        row = self._selected_row()
+        self._updating_detail = True
+        self._detail_undo_row = -1
+        try:
+            if not page or not (0 <= row < len(page.regions)):
+                self.lbl_detail_idx.setText("선택된 항목 없음")
+                self.cb_detail_kind.setEnabled(False)
+                self.btn_copy_orig.setEnabled(False)
+                self.lbl_detail_warn.hide()
+                self.lbl_detail_orig.setText("표에서 항목을 선택하면 여기서 편하게 번역문을 수정할 수 있습니다.")
+                self.ed_detail_trans.setPlainText("")
+                self.ed_detail_trans.setEnabled(False)
+                return
+            r = page.regions[row]
+            busy = self._busy()
+            self.lbl_detail_idx.setText(f"#{row + 1} 항목")
+            self.cb_detail_kind.setEnabled(not busy)
+            self.cb_detail_kind.setCurrentText(KINDS.get(r.kind, "말풍선"))
+            self.btn_copy_orig.setEnabled(bool(r.original))
+            if r.warn:
+                self.lbl_detail_warn.setText(f"주의: {WARN_TEXT.get(r.warn, r.warn)}")
+                self.lbl_detail_warn.show()
+            else:
+                self.lbl_detail_warn.hide()
+            self.lbl_detail_orig.setText(f"원문: {r.original}" if r.original else "원문: (비어 있음 — 직접 그린 박스)")
+            if self.ed_detail_trans.toPlainText() != r.translation:
+                self.ed_detail_trans.setPlainText(r.translation)
+            self.ed_detail_trans.setEnabled(not busy)
+        finally:
+            self._updating_detail = False
+
+    def _on_detail_kind_changed(self, *_):
+        if self._updating_detail or self._busy():
+            return
+        page = self.page()
+        row = self._selected_row()
+        if not page or not (0 <= row < len(page.regions)):
+            return
+        label = self.cb_detail_kind.currentText()
+        kind = KIND_BY_LABEL.get(label, page.regions[row].kind)
+        if kind != page.regions[row].kind:
+            self._push_undo(page)
+            page.regions[row].kind = kind
+            it = self.table.item(row, 1)
+            if it is not None:
+                self._filling_table = True
+                it.setText(label)
+                self._filling_table = False
+            self._region_changed(page)
+            self._update_buttons()
+
+    def _on_detail_trans_changed(self):
+        if self._updating_detail or self._busy():
+            return
+        page = self.page()
+        row = self._selected_row()
+        if not page or not (0 <= row < len(page.regions)):
+            return
+        text = self.ed_detail_trans.toPlainText()
+        r = page.regions[row]
+        if text == r.translation:
+            return
+        if self._detail_undo_row != row:
+            self._push_undo(page)
+            self._detail_undo_row = row
+        r.translation = text
+        it = self.table.item(row, 3)
+        if it is not None:
+            self._filling_table = True
+            it.setText(text)
+            it.setBackground(QColor(0, 0, 0, 0) if text.strip() else self._empty_cell_bg())
+            self._filling_table = False
+            self.table.resizeRowToContents(row)
+        self._region_changed(page)
+        self._update_buttons()
+
+    def _copy_selected_orig(self):
+        page = self.page()
+        row = self._selected_row()
+        if page and 0 <= row < len(page.regions) and page.regions[row].original:
+            QApplication.clipboard().setText(page.regions[row].original)
+            self.statusBar().showMessage("원문을 클립보드에 복사했습니다.", 2500)
+
     def fill_table(self, select: int = -1):
         self._filling_table = True
         self.table.setRowCount(0)
         page = self.page()
+        empty_bg = self._empty_cell_bg()
         if page:
             for i, r in enumerate(page.regions):
                 self.table.insertRow(i)
@@ -2216,8 +3293,7 @@ class MainWindow(QMainWindow):
                     if c in (0, 2):
                         it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     if c == 3 and not text.strip():
-                        it.setBackground(QColor(255, 230, 180))
-                        it.setForeground(QColor(30, 30, 30))
+                        it.setBackground(empty_bg)
                     self.table.setItem(i, c, it)
                 self._mark_warn_row(i, r)
             self.table.resizeRowsToContents()
@@ -2225,7 +3301,9 @@ class MainWindow(QMainWindow):
                 self.table.selectRow(select)
         self._filling_table = False
         n = len(page.regions) if page else 0
-        self.right_tabs.setTabText(0, f"번역문 ({n})" if n else "번역문")
+        self.inspector_tabs.setTabText(0, f"번역문 ({n})" if n else "번역문")
+        self._apply_table_filter()
+        self._sync_detail_panel()
 
     def _mark_warn_row(self, row: int, r: Region):
         it = self.table.item(row, 0)
@@ -2233,18 +3311,21 @@ class MainWindow(QMainWindow):
             return
         was = self._filling_table
         self._filling_table = True
+        t = ui_style.get_tokens(self._theme)
         if r.warn:
-            it.setText(f"⚠ {row + 1}")
-            it.setBackground(QColor(255, 170, 170))
-            it.setForeground(QColor(30, 30, 30))
+            it.setText(str(row + 1))
+            it.setIcon(ui_style.make_icon("warning", t["danger"], 14))
+            it.setBackground(self._warn_cell_bg())
+            it.setForeground(QColor(t["danger"]))
             tip = WARN_TEXT.get(r.warn, r.warn)
             for c in range(4):
                 if self.table.item(row, c):
                     self.table.item(row, c).setToolTip(tip)
         else:
             it.setText(str(row + 1))
+            it.setIcon(QIcon())
             it.setBackground(QColor(0, 0, 0, 0))
-            it.setData(Qt.ItemDataRole.ForegroundRole, None)
+            it.setForeground(QColor(t["text_secondary"]))
             for c in range(4):
                 if self.table.item(row, c):
                     self.table.item(row, c).setToolTip("")
@@ -2256,6 +3337,7 @@ class MainWindow(QMainWindow):
             for i, r in enumerate(page.regions[: self.table.rowCount()]):
                 self._mark_warn_row(i, r)
             self._update_list_item(self.current)
+            self._sync_detail_panel()
 
     def _region_changed(self, page: Page):
         page.result = None
@@ -2313,14 +3395,10 @@ class MainWindow(QMainWindow):
             self._push_undo(page)
             r.translation = item.text()
             self._filling_table = True
-            if item.text().strip():
-                item.setBackground(QColor(0, 0, 0, 0))
-                item.setData(Qt.ItemDataRole.ForegroundRole, None)
-            else:
-                item.setBackground(QColor(255, 230, 180))
-                item.setForeground(QColor(30, 30, 30))
+            item.setBackground(QColor(0, 0, 0, 0) if item.text().strip() else self._empty_cell_bg())
             self._filling_table = False
             self.table.resizeRowToContents(item.row())
+            self._sync_detail_panel()
             self._region_changed(page)
             self._update_buttons()
         elif item.column() == 1:
@@ -2328,6 +3406,7 @@ class MainWindow(QMainWindow):
             if kind != r.kind:
                 self._push_undo(page)
                 r.kind = kind
+                self._sync_detail_panel()
                 self._region_changed(page)
                 self._update_buttons()
 
@@ -2340,6 +3419,7 @@ class MainWindow(QMainWindow):
             self.view.highlight(page.regions[row])
         else:
             self.view.highlight(None)
+        self._sync_detail_panel()
 
     def delete_region(self):
         page = self.page()
@@ -2405,6 +3485,7 @@ class MainWindow(QMainWindow):
             item = self.table.item(idx, 0)
             if item:
                 self.table.scrollToItem(item)
+            self._sync_detail_panel()
 
     def on_box_drawn(self, rect: QRectF):
         page = self.page()
@@ -2497,8 +3578,8 @@ class MainWindow(QMainWindow):
     def _api_key(self) -> str:
         key = self.ed_key.text().strip() or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
         if not key:
-            self.right_tabs.setCurrentIndex(1)
-            QMessageBox.information(self, "API 키 필요", "[기본 설정] 탭에 Gemini API 키를 입력하세요.")
+            self.inspector_tabs.setCurrentIndex(1)
+            QMessageBox.information(self, "API 키 필요", "오른쪽 [설정] 탭에 Gemini API 키를 입력하세요.")
             self.ed_key.setFocus()
         return key
 
@@ -2650,7 +3731,7 @@ class MainWindow(QMainWindow):
         self.mark_dirty()
         n_warn = sum(1 for r in regions if r.warn)
         if n_warn:
-            self.statusBar().showMessage(f"{page.name}: ⚠ 확인이 필요한 항목 {n_warn}개 (표에서 빨간 줄에 마우스를 올리면 이유)", 8000)
+            self.statusBar().showMessage(f"{page.name}: 확인이 필요한 항목 {n_warn}개 (표에서 빨간 줄에 마우스를 올리면 이유)", 8000)
         if idx == self.current:
             if not self.act_edit.isChecked():
                 self.btn_res.setChecked(True)
@@ -2684,7 +3765,10 @@ class MainWindow(QMainWindow):
         if self._fail_count:
             msg += f", 실패 {self._fail_count}장 (목록에서 마우스를 올리면 오류 내용)"
         if getattr(self, "_session_usage", None) and self._session_usage.get("calls"):
-            msg += f" · {format_usage(self._session_usage)}"
+            usage_str = format_usage(self._session_usage)
+            msg += f" · {usage_str}"
+            self.lbl_status_usage.setText(usage_str)
+            self.lbl_status_usage.show()
         self.statusBar().showMessage(msg)
         self._update_buttons()
 
@@ -2698,6 +3782,7 @@ class MainWindow(QMainWindow):
         dev = self.cb_device.currentData() or "auto"
         models.set_device(dev)
         self.cb_device.setItemText(0, f"자동 ({models.active_device_label() if dev == 'auto' else 'GPU 우선'})")
+        self._update_status_pills()
         self.statusBar().showMessage(f"가속 장치 변경: {models.active_device_label()}", 4000)
 
     def on_lama_toggled(self, on: bool):
@@ -2904,6 +3989,8 @@ class MainWindow(QMainWindow):
         busy = self._busy()
         has = bool(self.pages)
         cur_page = self.page()
+        has_cur = cur_page is not None
+        edit_on = self.act_edit.isChecked()
         self.act_add.setEnabled(not busy)
         self.act_folder.setEnabled(not busy)
         self.act_all.setEnabled(has and not busy)
@@ -2924,39 +4011,18 @@ class MainWindow(QMainWindow):
         self.btn_page_up.setEnabled(not busy and self.current > 0)
         self.btn_page_down.setEnabled(not busy and 0 <= self.current < len(self.pages) - 1)
         self.btn_page_del.setEnabled(not busy and self.current >= 0)
-        self.btn_prev.setEnabled(self.current > 0)
-        self.btn_next.setEnabled(0 <= self.current < len(self.pages) - 1)
-        self.lbl_page.setText(f"{self.current + 1} / {len(self.pages)}" if self.pages and self.current >= 0 else "- / -")
+        self.btn_prev_page.setEnabled(self.current > 0)
+        self.btn_next_page.setEnabled(0 <= self.current < len(self.pages) - 1)
+        self.btn_split.setEnabled(not edit_on and bool(cur_page and cur_page.has_output))
+        for b in (self.btn_fit_width, self.btn_fit_height, self.btn_fit_page, self.btn_zoom_in, self.btn_zoom_out, self.btn_zoom_pct):
+            b.setEnabled(has_cur)
+        self._refresh_fit_icons()
         self.table.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers
             if busy
             else QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed
         )
-
-
-APP_QSS = """
-QToolBar#mainToolbar { spacing: 4px; padding: 4px 6px; border: none; border-bottom: 1px solid palette(mid); }
-QToolBar#mainToolbar QToolButton { padding: 4px 8px; border-radius: 6px; }
-QToolBar#mainToolbar QToolButton:hover { background: rgba(47, 111, 223, 0.18); }
-QToolBar#mainToolbar QToolButton:checked { background: rgba(47, 111, 223, 0.32); }
-QToolBar#mainToolbar QToolButton#primaryAction { background: #2f6fdf; color: white; font-weight: bold; padding: 4px 12px; }
-QToolBar#mainToolbar QToolButton#primaryAction:hover { background: #3d7cf0; }
-QToolBar#mainToolbar QToolButton#primaryAction:disabled { background: rgba(47, 111, 223, 0.35); color: rgba(255, 255, 255, 0.6); }
-QPushButton { padding: 4px 10px; border-radius: 5px; border: 1px solid palette(mid); background: palette(button); }
-QPushButton:hover { border-color: #2f6fdf; }
-QPushButton:disabled { color: palette(mid); }
-QPushButton:checked { background: #2f6fdf; color: white; border-color: #2a63c8; }
-QLabel#mutedLabel { color: palette(placeholder-text); }
-QLabel#sectionLabel { font-weight: bold; padding-top: 2px; }
-QTabWidget::pane { border: none; }
-QTabBar::tab { padding: 6px 14px; }
-QTabBar::tab:selected { font-weight: bold; }
-QListWidget { border: none; }
-QListWidget::item { padding: 4px; border-radius: 6px; }
-QListWidget::item:selected { background: rgba(47, 111, 223, 0.35); color: palette(text); }
-QTableWidget { border: 1px solid palette(mid); border-radius: 4px; alternate-background-color: rgba(127, 127, 127, 0.10); }
-QHeaderView::section { padding: 4px 6px; border: none; border-bottom: 1px solid palette(mid); background: palette(button); color: palette(button-text); font-weight: bold; }
-"""
+        self._update_page_summary()
 
 
 def _install_crash_hook():
@@ -2985,7 +4051,6 @@ def _install_crash_hook():
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setStyleSheet(APP_QSS)
     _install_crash_hook()
     w = MainWindow()
     w.show()
