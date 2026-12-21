@@ -727,6 +727,8 @@ class TranslateWorker(QThread):
                     stop_event=self._stop_event,
                     rtl=self.opts.get("rtl", True),
                     thinking_level=self.opts.get("thinking_level"),
+                    service_tier=self.opts.get("service_tier"),
+                    usage_out=usage,
                 )
                 mask = page.text_mask
                 out = render(
@@ -742,7 +744,7 @@ class TranslateWorker(QThread):
                     self.fresh[idx] = regions
                     for k, v in names:
                         self.auto.setdefault(k, v)
-                self.page_done.emit(idx, out, regions, {"names": names, "mask": mask, "cache": cache, "skipped": skipped})
+                self.page_done.emit(idx, out, regions, {"names": names, "mask": mask, "cache": cache, "skipped": skipped, "usage": usage})
                 return
             out, regions = translate_image(
                 page.image,

@@ -46,61 +46,16 @@ SERVICE_TIERS = {
     "standard": "표준 (빠름)",
     "flex": "Flex (50% 할인 · 지연 가능)",
 }
-_KRW_PER_USD = 1400
-
-
-def _model_rates_usd(model: str) -> Optional[tuple[float, float]]:
-    """모델별 100만 토큰당 (입력 USD, 출력 USD) 추정 단가. 모르면 None."""
-    import datetime
-
-    m = (model or "").strip().lower()
-    if "gemini-helium" in m or "gemini-4-hydrogen" in m:
-        return (1.50, 7.50)
-    if "gemini-4-neon" in m:
-        return (3.00, 15.00)
-    if "gemini-3.7-flash" in m or "gemini-3.8-flash" in m:
-        if datetime.date.today() < datetime.date(2027, 1, 1):
-            return (0.75, 3.75)
-        return (1.50, 7.50)
-    return None
-
-
-def estimate_cost_usd(
-    model: str,
-    prompt_tokens: int,
-    output_tokens: int,
-    thought_tokens: int = 0,
-    cached_tokens: int = 0,
-    service_tier: Optional[str] = None,
-) -> Optional[float]:
-    rates = _model_rates_usd(model)
-    if rates is None:
-        return None
-    in_rate, out_rate = rates
-    if (service_tier or "").strip().lower() == "flex":
-        in_rate *= 0.5
-        out_rate *= 0.5
-    uncached = max(0, prompt_tokens - cached_tokens)
-    cost = (
-        uncached * in_rate
-        + cached_tokens * in_rate * 0.05
-        + (output_tokens + thought_tokens) * out_rate
-    ) / 1_000_000.0
-    return cost
 
 
 def merge_usage(dst: dict, src: dict) -> None:
     """두 usage dict를 dst에 누적한다."""
     for k in ("prompt", "output", "thought", "cached", "calls"):
         dst[k] = int(dst.get(k, 0)) + int(src.get(k, 0))
-    if src.get("cost_usd") is not None:
-        dst["cost_usd"] = float(dst.get("cost_usd") or 0.0) + float(src["cost_usd"])
-    elif "cost_usd" not in dst:
-        dst["cost_usd"] = None
 
 
 def format_usage(usage: dict) -> str:
-    """토큰 및 추정 비용 요약 문자열."""
+    """토큰 사용량 요약 문자열."""
     p = int(usage.get("prompt", 0))
     o = int(usage.get("output", 0))
     t = int(usage.get("thought", 0))
@@ -111,12 +66,7 @@ def format_usage(usage: dict) -> str:
     parts.append(f"출력 {o:,}")
     if t:
         parts.append(f"사고 {t:,}")
-    txt = " · ".join(parts) + " 토큰"
-    cost = usage.get("cost_usd")
-    if cost is not None:
-        krw = cost * _KRW_PER_USD
-        txt += f" · 추정 ${cost:.4f} (약 {krw:,.0f}원)"
-    return txt
+    return " · ".join(parts) + " 토큰"
 
 # ---------------------------------------------------------------------------
 # 데이터 구조
@@ -333,22 +283,19 @@ def _service_tier_value(tier: Optional[str]):
     return None
 
 
-def _record_usage(resp, model: str, service_tier: Optional[str], usage_out: Optional[dict], log: Optional[Callable[[str], None]]):
+def _record_usage(resp, usage_out: Optional[dict]) -> None:
+    """응답의 usage_metadata(토큰 수)를 usage_out에 누적한다."""
     meta = getattr(resp, "usage_metadata", None)
-    if meta is None:
+    if meta is None or usage_out is None:
         return
-    prompt = int(getattr(meta, "prompt_token_count", 0) or 0)
-    output = int(getattr(meta, "candidates_token_count", 0) or 0)
-    thought = int(getattr(meta, "thoughts_token_count", 0) or 0)
-    cached = int(getattr(meta, "cached_content_token_count", 0) or 0)
-    eff_tier = str(getattr(meta, "service_tier", "") or service_tier or "standard").split(".")[-1].lower()
-    cost = estimate_cost_usd(model, prompt, output, thought, cached, service_tier=eff_tier)
-    entry = {"prompt": prompt, "output": output, "thought": thought, "cached": cached, "calls": 1, "cost_usd": cost}
-    if usage_out is not None:
-        merge_usage(usage_out, entry)
-    if log:
-        tag = "[Flex] " if eff_tier == "flex" else ""
-        log(f"  {tag}{format_usage(entry)}")
+    entry = {
+        "prompt": int(getattr(meta, "prompt_token_count", 0) or 0),
+        "output": int(getattr(meta, "candidates_token_count", 0) or 0),
+        "thought": int(getattr(meta, "thoughts_token_count", 0) or 0),
+        "cached": int(getattr(meta, "cached_content_token_count", 0) or 0),
+        "calls": 1,
+    }
+    merge_usage(usage_out, entry)
 
 
 def _call_gemini(
@@ -369,6 +316,8 @@ def _call_gemini(
     use_safety = True
     use_thinking = _thinking_config(thinking_level) is not None
     use_tier = _service_tier_value(service_tier) is not None
+    if not use_tier and (service_tier or "").strip().lower() not in ("", "standard") and log:
+        log(f"설치된 google-genai가 service_tier='{service_tier}'를 지원하지 않아 표준 요금으로 요청합니다 (1.69 이상 필요).")
     last_err: Exception | None = None
     attempt = rate_waits = 0
     while attempt < retries:
@@ -389,7 +338,7 @@ def _call_gemini(
             resp = client.models.generate_content(
                 model=model, contents=contents, config=types.GenerateContentConfig(**cfg)
             )
-            _record_usage(resp, model, service_tier if use_tier else "standard", usage_out, log)
+            _record_usage(resp, usage_out)
             pf = getattr(resp, "prompt_feedback", None)
             if pf is not None and getattr(pf, "block_reason", None):
                 raise ContentBlocked(f"입력 차단 ({pf.block_reason})")
@@ -2225,6 +2174,8 @@ def translate_regions(
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
     thinking_level: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    usage_out: Optional[dict] = None,
 ) -> tuple[list[Region], int]:
     """[박스 기준 번역] 이미 정해진 박스(1차 스캔 + 사용자 수정)는 그대로 두고 번역만 받는다.
     박스마다 번호를 그려 페이지째 보내고, 차단되면 박스 부분만 잘라 보낸다.
@@ -2260,7 +2211,15 @@ def translate_regions(
         done_ctx = [results[i] for i in sorted(results)]
         ctx = context if not done_ctx else build_context(done_ctx)
         gl = merge_glossary(glossary, auto)
-        kw = dict(context=ctx, log=log, stop_event=stop_event, rtl=rtl, thinking_level=thinking_level)
+        kw = dict(
+            context=ctx,
+            log=log,
+            stop_event=stop_event,
+            rtl=rtl,
+            thinking_level=thinking_level,
+            service_tier=service_tier,
+            usage_out=usage_out,
+        )
         if mode == "text":
             found, names = translate_crops(part, boxes, api_key, model, gl, **kw)
         else:
