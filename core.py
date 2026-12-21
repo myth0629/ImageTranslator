@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 DEFAULT_MODEL = "gemini-3.7-flash"
 MODEL_CHOICES = [
+    "gemini-helium",
     "gemini-4-hydrogen",
     "gemini-4-neon",
     "gemini-3.8-flash",
@@ -34,6 +35,13 @@ MODEL_CHOICES = [
     "gemini-3.5-flash",
     "gemini-3.1-pro-preview",
 ]
+THINKING_LEVELS = {
+    "auto": "모델 기본값",
+    "minimal": "최소 (가장 빠름·저렴)",
+    "low": "낮음 (비용·속도 권장)",
+    "medium": "보통",
+    "high": "높음",
+}
 
 # ---------------------------------------------------------------------------
 # 데이터 구조
@@ -209,6 +217,29 @@ def _sleep_interruptible(seconds: float, stop_event: Optional[threading.Event] =
         time.sleep(seconds)
 
 
+def _thinking_config(level: Optional[str]):
+    """thinking_level 문자열을 google.genai.types.ThinkingConfig 로 변환. 'auto'/빈값이면 None."""
+    norm = (level or "").strip().lower()
+    if not norm or norm == "auto":
+        return None
+    from google.genai import types
+
+    enum_cls = getattr(types, "ThinkingLevel", None)
+    if enum_cls is None:
+        return None
+    mapping = {
+        "minimal": enum_cls.MINIMAL,
+        "low": enum_cls.LOW,
+        "medium": enum_cls.MEDIUM,
+        "high": enum_cls.HIGH,
+        "xhigh": getattr(enum_cls, "XHIGH", enum_cls.HIGH),
+    }
+    val = mapping.get(norm)
+    if val is None:
+        return None
+    return types.ThinkingConfig(thinking_level=val)
+
+
 def _call_gemini(
     client,
     model: str,
@@ -217,11 +248,13 @@ def _call_gemini(
     retries: int = 3,
     log: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    thinking_level: Optional[str] = None,
 ):
     """구조화 출력 호출 + 차단 감지 + 재시도. 차단이면 ContentBlocked (재시도 안 함)."""
     from google.genai import types
 
     use_safety = True
+    use_thinking = _thinking_config(thinking_level) is not None
     last_err: Exception | None = None
     attempt = rate_waits = 0
     while attempt < retries:
@@ -231,6 +264,10 @@ def _call_gemini(
             cfg = dict(response_mime_type="application/json", response_schema=schema)
             if use_safety:
                 cfg["safety_settings"] = _safety_settings()
+            if use_thinking:
+                tc = _thinking_config(thinking_level)
+                if tc is not None:
+                    cfg["thinking_config"] = tc
             resp = client.models.generate_content(
                 model=model, contents=contents, config=types.GenerateContentConfig(**cfg)
             )
@@ -260,6 +297,11 @@ def _call_gemini(
             msg = str(e).lower()
             if use_safety and "safety" in msg and ("400" in msg or "invalid" in msg):
                 use_safety = False  # 이 모델이 안전 설정을 거부하면 설정 없이 다시
+                continue
+            if use_thinking and "thinking" in msg and ("400" in msg or "invalid" in msg or "not supported" in msg or "unsupported" in msg):
+                use_thinking = False  # 이 모델이 thinking_level 설정을 지원하지 않으면 기본값으로 다시
+                if log:
+                    log(f"모델({model})이 thinking_level='{thinking_level}'을 지원하지 않아 기본값으로 재시도합니다.")
                 continue
             if "api key not valid" in msg or "api_key_invalid" in msg or "permission_denied" in msg:
                 raise RuntimeError(f"API 키 오류: {e}")
@@ -309,6 +351,7 @@ def detect_and_translate(
     log: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
+    thinking_level: Optional[str] = None,
 ) -> tuple[list[Region], list[tuple[str, str]]]:
     """[페이지 모드] 이미지를 통째로 보내 (Region 목록, 고유명사 목록)을 돌려준다."""
     client = _client(api_key)
@@ -321,6 +364,7 @@ def detect_and_translate(
         retries,
         log=log,
         stop_event=stop_event,
+        thinking_level=thinking_level,
     )
     res = res if isinstance(res, _PageResult) else _PageResult(**res)
     regions: list[Region] = []
@@ -428,6 +472,7 @@ def translate_crops(
     log: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
+    thinking_level: Optional[str] = None,
 ) -> tuple[list[Region], list[tuple[str, str]]]:
     """[텍스트만 모드] 글자 부분만 잘라서 번호와 함께 보낸다. 그림은 전송되지 않는다.
     GUI에서 직접 그린 새 박스를 번역할 때도 사용."""
@@ -450,7 +495,9 @@ def translate_crops(
         )
     )
 
-    res = _call_gemini(client, model, contents, _CropPage, retries, log=log, stop_event=stop_event)
+    res = _call_gemini(
+        client, model, contents, _CropPage, retries, log=log, stop_event=stop_event, thinking_level=thinking_level
+    )
     res = res if isinstance(res, _CropPage) else _CropPage(**res)
     regions = []
     seen_ids: set[int] = set()
@@ -475,10 +522,20 @@ def translate_text_only(
     log: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
+    thinking_level: Optional[str] = None,
 ):
     boxes = _reading_order(detect_bubbles_local(image), image.height, rtl=rtl)
     return translate_crops(
-        image, boxes, api_key, model, glossary, context=context, log=log, stop_event=stop_event, rtl=rtl
+        image,
+        boxes,
+        api_key,
+        model,
+        glossary,
+        context=context,
+        log=log,
+        stop_event=stop_event,
+        rtl=rtl,
+        thinking_level=thinking_level,
     )
 
 
@@ -559,6 +616,7 @@ def translate_boxes_with_page(
     log: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
+    thinking_level: Optional[str] = None,
 ) -> tuple[list[Region], list[tuple[str, str]]]:
     """로컬 감지 박스에 번호를 그려 페이지째 보내고, 번호별 번역을 받는다."""
     if not boxes:
@@ -578,7 +636,14 @@ def translate_boxes_with_page(
         glossary_clause=_glossary_clause(glossary),
     )
     res = _call_gemini(
-        client, model, [_jpeg_part(_draw_box_markers(image, boxes)), prompt], _BoxPage, retries, log=log, stop_event=stop_event
+        client,
+        model,
+        [_jpeg_part(_draw_box_markers(image, boxes)), prompt],
+        _BoxPage,
+        retries,
+        log=log,
+        stop_event=stop_event,
+        thinking_level=thinking_level,
     )
     res = res if isinstance(res, _BoxPage) else _BoxPage(**res)
     regions = []
@@ -1813,6 +1878,7 @@ def translate_image(
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
     font_map: Optional[dict[str, str]] = None,
+    thinking_level: Optional[str] = None,
 ) -> tuple[Image.Image, list[Region]]:
     """mode: "auto" = 페이지 전송, 차단되면 텍스트만 / "page" = 페이지만 / "text" = 텍스트만
     detector: "gemini" = Gemini가 위치까지 찾음 / "local" = 로컬 감지 모델로 위치를 찾고 Gemini는 번역만
@@ -1860,9 +1926,19 @@ def translate_image(
                 log=log,
                 stop_event=stop_event,
                 rtl=rtl,
+                thinking_level=thinking_level,
             )
             text_fn = lambda: translate_crops(
-                part, boxes, api_key, model, slice_glossary, context=ctx, log=log, stop_event=stop_event, rtl=rtl
+                part,
+                boxes,
+                api_key,
+                model,
+                slice_glossary,
+                context=ctx,
+                log=log,
+                stop_event=stop_event,
+                rtl=rtl,
+                thinking_level=thinking_level,
             )
         else:
             if full_mask is not None:
@@ -1880,9 +1956,18 @@ def translate_image(
                 log=log,
                 stop_event=stop_event,
                 rtl=rtl,
+                thinking_level=thinking_level,
             )
             text_fn = lambda: translate_text_only(
-                part, api_key, model, slice_glossary, ctx, log=log, stop_event=stop_event, rtl=rtl
+                part,
+                api_key,
+                model,
+                slice_glossary,
+                ctx,
+                log=log,
+                stop_event=stop_event,
+                rtl=rtl,
+                thinking_level=thinking_level,
             )
 
         if mode == "text":

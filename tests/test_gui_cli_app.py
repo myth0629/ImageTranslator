@@ -301,15 +301,22 @@ class TestGUI(unittest.TestCase):
             self.assertEqual(self.win.ed_font_sfx.text(), "C:/fonts/sfx.ttf")
             self.assertEqual(self.win.cb_device.currentData(), "cpu")
 
-            # Verify .mtproj round-trip preserves font_map fields
+            # Verify .mtproj round-trip preserves font_map fields and thinking_level
+            self.win.cb_thinking.setCurrentIndex(self.win.cb_thinking.findData("minimal"))
+            self.win._save_settings()
+            self.win.cb_thinking.setCurrentIndex(self.win.cb_thinking.findData("high"))
+            self.win._load_settings()
+            self.assertEqual(self.win.cb_thinking.currentData(), "minimal")
             proj = self.td / "fonts.mtproj"
             self.win.project_path = str(proj)
             self.assertTrue(self.win.save_project())
             self.win.ed_font_narration.clear()
             self.win.ed_font_sfx.clear()
+            self.win.cb_thinking.setCurrentIndex(self.win.cb_thinking.findData("high"))
             self.win.open_project(str(proj))
             self.assertEqual(self.win.ed_font_narration.text(), "C:/fonts/narr.ttf")
             self.assertEqual(self.win.ed_font_sfx.text(), "C:/fonts/sfx.ttf")
+            self.assertEqual(self.win.cb_thinking.currentData(), "minimal")
         finally:
             models.set_device(orig_dev)
 
@@ -339,6 +346,7 @@ class TestCLI(unittest.TestCase):
         self.assertIn("--font-narration", r.stdout)
         self.assertIn("--font-sfx", r.stdout)
         self.assertIn("--device", r.stdout)
+        self.assertIn("--thinking-level", r.stdout)
 
         rr = subprocess.run(
             [sys.executable, "cli.py", "render", "--help"],
@@ -386,6 +394,7 @@ class TestCLI(unittest.TestCase):
                 detector="gemini",
                 lama=False,
                 device="auto",
+                thinking_level="low",
                 direction="ltr",
                 workers=1,
                 skip_existing=True,

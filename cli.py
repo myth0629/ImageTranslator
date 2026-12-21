@@ -133,6 +133,7 @@ def cmd_translate(args):
                 stop_event=stop_event,
                 rtl=(args.direction == "rtl"),
                 font_map=font_map,
+                thinking_level=args.thinking_level,
             )
         except InterruptedError:
             return
@@ -196,6 +197,12 @@ def main():
     t.add_argument("-o", "--output", default="output", help="결과 폴더 (기본: output)")
     t.add_argument("--api-key", help="Gemini API 키 (생략 시 GEMINI_API_KEY 환경변수)")
     t.add_argument("--model", default=DEFAULT_MODEL, help=f"모델 이름 (기본: {DEFAULT_MODEL})")
+    t.add_argument(
+        "--thinking-level",
+        choices=["auto", "minimal", "low", "medium", "high"],
+        default="auto",
+        help="Gemini 사고(Thinking) 강도 (기본: auto, 비용·속도 절약은 low/minimal)",
+    )
     t.add_argument("--glossary", help="용어집 파일 경로 또는 문자열 (예: 'ナルト=나루토, 반말 사용')")
     t.add_argument("--sfx", action="store_true", help="그림 위 효과음도 번역")
     t.add_argument(

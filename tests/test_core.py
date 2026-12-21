@@ -89,7 +89,7 @@ class TestWebtoonAndSplitting(unittest.TestCase):
         tall = Image.new("RGB", (200, 1000), "white")
         seen = []
 
-        def fake_det(part, api_key=None, model=None, glossary="", include_sfx=False, context="", log=None, stop_event=None, rtl=True):
+        def fake_det(part, api_key=None, model=None, glossary="", include_sfx=False, context="", log=None, stop_event=None, rtl=True, thinking_level=None):
             seen.append((glossary, rtl))
             if len(seen) == 1:
                 return [core.Region(10, 10, 60, 40, "ルフィ", "루피", "bubble")], [("ルフィ", "루피")]
@@ -277,6 +277,43 @@ class TestGeminiSchemaAndRetries(unittest.TestCase):
             with_sfx, _ = core.translate_boxes_with_page(img, boxes, api_key="k", include_sfx=True, rtl=False)
         self.assertEqual([(r.translation, r.kind) for r in no_sfx], [("하나", "narration")])
         self.assertEqual([(r.translation, r.kind) for r in with_sfx], [("하나", "narration"), ("둘", "sfx")])
+
+    def test_gemini_helium_listed_and_thinking_level_fallback(self):
+        from google.genai import types
+
+        self.assertIn("gemini-helium", core.MODEL_CHOICES)
+        self.assertIsNone(core._thinking_config("auto"))
+        self.assertEqual(core._thinking_config("low").thinking_level, types.ThinkingLevel.LOW)
+        self.assertEqual(core._thinking_config("minimal").thinking_level, types.ThinkingLevel.MINIMAL)
+
+        seen_cfgs = []
+
+        class ThinkingModels:
+            def __init__(self):
+                self.calls = 0
+
+            def generate_content(self, **kw):
+                self.calls += 1
+                seen_cfgs.append(kw["config"])
+                if self.calls == 1:
+                    raise RuntimeError("400 INVALID_ARGUMENT: thinking_level is not supported by this model")
+
+                class R:
+                    prompt_feedback = None
+                    candidates = []
+                    parsed = {"ok": True}
+                    text = ""
+
+                return R()
+
+        logs = []
+        client = type("C", (), {"models": ThinkingModels()})()
+        out = core._call_gemini(client, "legacy-model", ["x"], dict, log=logs.append, thinking_level="low")
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(len(seen_cfgs), 2)
+        self.assertEqual(seen_cfgs[0].thinking_config.thinking_level, types.ThinkingLevel.LOW)
+        self.assertIsNone(seen_cfgs[1].thinking_config)
+        self.assertTrue(any("thinking_level" in m for m in logs))
 
 
 class TestProTypesetAndCleaning(unittest.TestCase):

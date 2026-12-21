@@ -63,6 +63,7 @@ from core import (
     DEFAULT_MODEL,
     MODEL_CHOICES,
     MODES,
+    THINKING_LEVELS,
     WARN_TEXT,
     Region,
     build_context,
@@ -658,6 +659,7 @@ class TranslateWorker(QThread):
                 stop_event=self._stop_event,
                 rtl=self.opts.get("rtl", True),
                 font_map=self.opts.get("font_map"),
+                thinking_level=self.opts.get("thinking_level"),
             )
             with self._lock:
                 self.fresh[idx] = regions
@@ -1128,6 +1130,14 @@ class MainWindow(QMainWindow):
         self.cb_model.setEditable(True)
         self.cb_model.addItems(MODEL_CHOICES)
         form.addRow("모델", self.cb_model)
+        self.cb_thinking = QComboBox()
+        for key, label in THINKING_LEVELS.items():
+            self.cb_thinking.addItem(label, key)
+        self.cb_thinking.setToolTip(
+            "Gemini 사고(Thinking) 강도. 사고 토큰도 출력 비용에 합산됩니다.\n"
+            "만화 번역은 '낮음' 또는 '최소'를 권장하며, 미지원 모델은 자동으로 기본값으로 재시도합니다."
+        )
+        form.addRow("사고 강도", self.cb_thinking)
         self.cb_mode = QComboBox()
         for key, label in MODES.items():
             self.cb_mode.addItem(label, key)
@@ -1308,6 +1318,7 @@ class MainWindow(QMainWindow):
     def _load_settings(self):
         s = self.settings
         self.cb_model.setCurrentText(s.value("model", DEFAULT_MODEL))
+        self.cb_thinking.setCurrentIndex(max(0, self.cb_thinking.findData(s.value("thinking_level", "low"))))
         self.cb_mode.setCurrentIndex(max(0, self.cb_mode.findData(s.value("mode", "auto"))))
         self.cb_dir.setCurrentIndex(max(0, self.cb_dir.findData(s.value("direction", "rtl"))))
         self.ed_glossary.setPlainText(s.value("glossary", ""))
@@ -1338,6 +1349,7 @@ class MainWindow(QMainWindow):
     def _save_settings(self):
         s = self.settings
         s.setValue("model", self.cb_model.currentText())
+        s.setValue("thinking_level", self.cb_thinking.currentData() or "auto")
         s.setValue("mode", self.cb_mode.currentData())
         s.setValue("direction", self.cb_dir.currentData())
         s.setValue("glossary", self.ed_glossary.toPlainText())
@@ -1418,6 +1430,7 @@ class MainWindow(QMainWindow):
                 "font_sfx": self.ed_font_sfx.text(),
                 "sfx": self.chk_sfx.isChecked(),
                 "mode": self.cb_mode.currentData() or "auto",
+                "thinking_level": self.cb_thinking.currentData() or "auto",
                 "detector": self.cb_detector.currentData() or "gemini",
                 "use_lama": self.chk_lama.isChecked(),
             },
@@ -1512,6 +1525,10 @@ class MainWindow(QMainWindow):
                 idx = self.cb_mode.findData(ps["mode"])
                 if idx >= 0:
                     self.cb_mode.setCurrentIndex(idx)
+            if "thinking_level" in ps:
+                idx = self.cb_thinking.findData(ps["thinking_level"])
+                if idx >= 0:
+                    self.cb_thinking.setCurrentIndex(idx)
             if "detector" in ps:
                 det = ps["detector"]
                 if det == "local" and not models.is_available("detector"):
@@ -2159,11 +2176,14 @@ class MainWindow(QMainWindow):
         ctx = build_context(others)
         glossary = merge_glossary(self.ed_glossary.toPlainText(), parse_glossary(self.ed_auto.toPlainText()))
         model = self.cb_model.currentText().strip() or DEFAULT_MODEL
+        thinking_level = self.cb_thinking.currentData() or "auto"
         rtl = self.cb_dir.currentData() != "ltr"
         image = page.image
 
         def job():
-            return translate_crops(image, boxes, key, model, glossary, context=ctx, rtl=rtl)
+            return translate_crops(
+                image, boxes, key, model, glossary, context=ctx, rtl=rtl, thinking_level=thinking_level
+            )
 
         self.box_worker = FuncWorker(job)
         self.box_worker.done.connect(lambda res, p=page, t=targets, b=boxes: self._on_boxes_translated(p, t, b, res))
@@ -2241,6 +2261,7 @@ class MainWindow(QMainWindow):
         opts = {
             "api_key": key,
             "model": self.cb_model.currentText().strip() or DEFAULT_MODEL,
+            "thinking_level": self.cb_thinking.currentData() or "auto",
             "glossary": self.ed_glossary.toPlainText(),
             "auto_glossary": parse_glossary(self.ed_auto.toPlainText()),
             "collect_names": self.chk_names.isChecked(),

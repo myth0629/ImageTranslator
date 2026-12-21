@@ -17,6 +17,7 @@ from core import (
     DEFAULT_MODEL,
     MODEL_CHOICES,
     MODES,
+    THINKING_LEVELS,
     Region,
     build_context,
     merge_glossary,
@@ -77,6 +78,7 @@ def run(
     detector="gemini",
     lama=False,
     direction="rtl",
+    thinking_level="auto",
     progress=gr.Progress(),
 ):
     if not files:
@@ -118,6 +120,7 @@ def run(
                 use_lama=lama,
                 mask_out=masks,
                 rtl=(direction == "rtl"),
+                thinking_level=thinking_level,
             )
         except Exception as e:
             raise gr.Error(f"{Path(path).name} 처리 실패: {e}")
@@ -182,6 +185,11 @@ with gr.Blocks(title="만화 자동 번역기") as demo:
                 placeholder="비워두면 GEMINI_API_KEY 환경변수 사용",
             )
             model = gr.Dropdown(MODEL_CHOICES, value=DEFAULT_MODEL, label="모델", allow_custom_value=True)
+            thinking_level = gr.Dropdown(
+                [(v, k) for k, v in THINKING_LEVELS.items()],
+                value="low",
+                label="사고 강도 (비용·속도)",
+            )
             glossary = gr.Textbox(
                 label="용어집 / 작품 정보 (선택)",
                 lines=4,
@@ -207,7 +215,7 @@ with gr.Blocks(title="만화 자동 번역기") as demo:
 
     run_btn.click(
         run,
-        [files, api_key, model, glossary, sfx, mode, detector, lama, direction],
+        [files, api_key, model, glossary, sfx, mode, detector, lama, direction, thinking_level],
         [gallery, table, download, pages_state],
     )
     rerender_btn.click(rerender, [table, pages_state, lama], [gallery, download, pages_state])
