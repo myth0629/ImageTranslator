@@ -611,3 +611,35 @@ class TestProTypesetAndCleaning(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLayoutFastPaths(unittest.TestCase):
+    def test_span_with_runs_matches_direct_scan(self):
+        import numpy as np
+        import cv2
+
+        rng = np.random.default_rng(0)
+        for _ in range(20):
+            inner = np.zeros((rng.integers(60, 200), rng.integers(60, 200)), np.uint8)
+            h, w = inner.shape
+            cv2.ellipse(inner, (w // 2, h // 2), (w // 3, h // 3), float(rng.integers(0, 180)), 0, 360, 1, -1)
+            runs = core._down_runs(inner)
+            for _ in range(30):
+                top, lh, cx = float(rng.uniform(-5, h)), int(rng.integers(4, 40)), float(rng.uniform(0, w))
+                self.assertEqual(core._span(inner, top, lh, cx, runs), core._span(inner, top, lh, cx))
+
+    def test_bubble_lobe_still_found(self):
+        import numpy as np
+        import cv2
+
+        gray = np.full((400, 400), 255, np.uint8)
+        cv2.ellipse(gray, (200, 200), (150, 110), 0, 0, 360, 0, 4)
+        res = core._bubble_lobe(gray, core.Region(130, 150, 270, 250, "a", "b", "bubble"))
+        self.assertIsNotNone(res)
+        lobe, wx, wy, _ = res
+        ys, xs = np.nonzero(lobe)
+        # 테두리 안쪽을 거의 다 채우되 바깥으로 새지 않음
+        self.assertGreater(xs.max() - xs.min(), 260)
+        self.assertLess(xs.max() - xs.min(), 300)
+        self.assertGreater(ys.max() - ys.min(), 180)
+        self.assertLess(ys.max() - ys.min(), 220)
