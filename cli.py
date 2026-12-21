@@ -26,7 +26,9 @@ from PIL import Image
 from core import (
     DEFAULT_MODEL,
     build_context,
+    format_usage,
     merge_glossary,
+    merge_usage,
     draw_debug,
     load_regions,
     natural_key,
@@ -79,6 +81,7 @@ def cmd_translate(args):
         if v
     } or None
     auto_names: dict[str, str] = {}
+    total_usage: dict = {}
     done: dict[int, list] = {}
     failed = 0
     lock = threading.Lock()
@@ -112,6 +115,7 @@ def cmd_translate(args):
             return
         print(f"[{i + 1}/{len(files)}] {f.name} 시작")
         names: list = []
+        usage: dict = {}
         try:
             with Image.open(f) as im:
                 img = im.convert("RGB")
@@ -134,6 +138,8 @@ def cmd_translate(args):
                 rtl=(args.direction == "rtl"),
                 font_map=font_map,
                 thinking_level=args.thinking_level,
+                service_tier=args.service_tier,
+                usage_out=usage,
             )
         except InterruptedError:
             return
@@ -150,6 +156,8 @@ def cmd_translate(args):
             done[i] = regions
             for k, v in names:
                 auto_names.setdefault(k, v)
+            if usage:
+                merge_usage(total_usage, usage)
         result.save(out_png)
         save_regions(out_json, f.name, img.size, regions)
         if args.debug:
@@ -164,6 +172,8 @@ def cmd_translate(args):
         (out_dir / "자동용어집.txt").write_text(
             "\n".join(f"{k} = {v}" for k, v in auto_names.items()), encoding="utf-8"
         )
+    if total_usage.get("calls"):
+        print(f"총 사용량: {format_usage(total_usage)}")
     if failed > 0:
         print(f"완료 (성공 {len(files) - failed}장, 실패 {failed}장) → {out_dir.resolve()}")
         sys.exit(1)
@@ -202,6 +212,12 @@ def main():
         choices=["auto", "minimal", "low", "medium", "high"],
         default="auto",
         help="Gemini 사고(Thinking) 강도 (기본: auto, 비용·속도 절약은 low/minimal)",
+    )
+    t.add_argument(
+        "--service-tier",
+        choices=["standard", "flex"],
+        default="standard",
+        help="API 서비스 티어: standard(빠름, 기본) / flex(50%% 할인, 지연 가능)",
     )
     t.add_argument("--glossary", help="용어집 파일 경로 또는 문자열 (예: 'ナルト=나루토, 반말 사용')")
     t.add_argument("--sfx", action="store_true", help="그림 위 효과음도 번역")

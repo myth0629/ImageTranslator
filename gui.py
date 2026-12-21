@@ -66,12 +66,15 @@ from core import (
     DEFAULT_MODEL,
     MODEL_CHOICES,
     MODES,
+    SERVICE_TIERS,
     THINKING_LEVELS,
     WARN_TEXT,
     Region,
     build_context,
     detect_regions,
+    format_usage,
     merge_glossary,
+    merge_usage,
     natural_key,
     parse_glossary,
     render,
@@ -694,6 +697,7 @@ class TranslateWorker(QThread):
         names: list = []
         masks: list = []
         cache: dict = {}
+        usage: dict = {}
         try:
             task = self.opts.get("task", "translate")
             if task == "scan":
@@ -723,6 +727,8 @@ class TranslateWorker(QThread):
                     stop_event=self._stop_event,
                     rtl=self.opts.get("rtl", True),
                     thinking_level=self.opts.get("thinking_level"),
+                    service_tier=self.opts.get("service_tier"),
+                    usage_out=usage,
                 )
                 mask = page.text_mask
                 out = render(
@@ -738,7 +744,7 @@ class TranslateWorker(QThread):
                     self.fresh[idx] = regions
                     for k, v in names:
                         self.auto.setdefault(k, v)
-                self.page_done.emit(idx, out, regions, {"names": names, "mask": mask, "cache": cache, "skipped": skipped})
+                self.page_done.emit(idx, out, regions, {"names": names, "mask": mask, "cache": cache, "skipped": skipped, "usage": usage})
                 return
             out, regions = translate_image(
                 page.image,
@@ -759,12 +765,19 @@ class TranslateWorker(QThread):
                 rtl=self.opts.get("rtl", True),
                 font_map=self.opts.get("font_map"),
                 thinking_level=self.opts.get("thinking_level"),
+                service_tier=self.opts.get("service_tier"),
+                usage_out=usage,
             )
             with self._lock:
                 self.fresh[idx] = regions
                 for k, v in names:
                     self.auto.setdefault(k, v)
-            self.page_done.emit(idx, out, regions, {"names": names, "mask": masks[0] if masks else None, "cache": cache})
+            self.page_done.emit(
+                idx,
+                out,
+                regions,
+                {"names": names, "mask": masks[0] if masks else None, "cache": cache, "usage": usage},
+            )
         except InterruptedError:
             return
         except Exception as e:
@@ -1323,6 +1336,15 @@ class MainWindow(QMainWindow):
             "만화 번역은 '낮음' 또는 '최소'를 권장하며, 미지원 모델은 자동으로 기본값으로 재시도합니다."
         )
         form.addRow("사고 강도", self.cb_thinking)
+        self.cb_tier = QComboBox()
+        for key, label in SERVICE_TIERS.items():
+            self.cb_tier.addItem(label, key)
+        self.cb_tier.setToolTip(
+            "API 서비스 티어.\n"
+            "· 표준: 몇 초 내 응답\n"
+            "· Flex: 표준 대비 50% 할인 (문맥·자동 용어집·차단 폴백 유지, 혼잡 시 수 분~15분 지연 가능)"
+        )
+        form.addRow("요금 티어", self.cb_tier)
         self.cb_mode = QComboBox()
         for key, label in MODES.items():
             self.cb_mode.addItem(label, key)
@@ -1534,6 +1556,7 @@ class MainWindow(QMainWindow):
         s = self.settings
         self.cb_model.setCurrentText(s.value("model", DEFAULT_MODEL))
         self.cb_thinking.setCurrentIndex(max(0, self.cb_thinking.findData(s.value("thinking_level", "low"))))
+        self.cb_tier.setCurrentIndex(max(0, self.cb_tier.findData(s.value("service_tier", "standard"))))
         self.cb_mode.setCurrentIndex(max(0, self.cb_mode.findData(s.value("mode", "auto"))))
         self.cb_dir.setCurrentIndex(max(0, self.cb_dir.findData(s.value("direction", "rtl"))))
         self.ed_glossary.setPlainText(s.value("glossary", ""))
@@ -1565,6 +1588,7 @@ class MainWindow(QMainWindow):
         s = self.settings
         s.setValue("model", self.cb_model.currentText())
         s.setValue("thinking_level", self.cb_thinking.currentData() or "auto")
+        s.setValue("service_tier", self.cb_tier.currentData() or "standard")
         s.setValue("mode", self.cb_mode.currentData())
         s.setValue("direction", self.cb_dir.currentData())
         s.setValue("glossary", self.ed_glossary.toPlainText())
@@ -1646,6 +1670,7 @@ class MainWindow(QMainWindow):
                 "sfx": self.chk_sfx.isChecked(),
                 "mode": self.cb_mode.currentData() or "auto",
                 "thinking_level": self.cb_thinking.currentData() or "auto",
+                "service_tier": self.cb_tier.currentData() or "standard",
                 "detector": self.cb_detector.currentData() or "gemini",
                 "use_lama": self.chk_lama.isChecked(),
             },
@@ -1744,6 +1769,10 @@ class MainWindow(QMainWindow):
                 idx = self.cb_thinking.findData(ps["thinking_level"])
                 if idx >= 0:
                     self.cb_thinking.setCurrentIndex(idx)
+            if "service_tier" in ps:
+                idx = self.cb_tier.findData(ps["service_tier"])
+                if idx >= 0:
+                    self.cb_tier.setCurrentIndex(idx)
             if "detector" in ps:
                 det = ps["detector"]
                 if det == "local" and not models.any_local_detector():
@@ -2412,12 +2441,21 @@ class MainWindow(QMainWindow):
         glossary = merge_glossary(self.ed_glossary.toPlainText(), parse_glossary(self.ed_auto.toPlainText()))
         model = self.cb_model.currentText().strip() or DEFAULT_MODEL
         thinking_level = self.cb_thinking.currentData() or "auto"
+        service_tier = self.cb_tier.currentData() or "standard"
         rtl = self.cb_dir.currentData() != "ltr"
         image = page.image
 
         def job():
             return translate_crops(
-                image, boxes, key, model, glossary, context=ctx, rtl=rtl, thinking_level=thinking_level
+                image,
+                boxes,
+                key,
+                model,
+                glossary,
+                context=ctx,
+                rtl=rtl,
+                thinking_level=thinking_level,
+                service_tier=service_tier,
             )
 
         self.box_worker = FuncWorker(job)
@@ -2543,6 +2581,7 @@ class MainWindow(QMainWindow):
             "api_key": key,
             "model": self.cb_model.currentText().strip() or DEFAULT_MODEL,
             "thinking_level": self.cb_thinking.currentData() or "auto",
+            "service_tier": self.cb_tier.currentData() or "standard",
             "glossary": self.ed_glossary.toPlainText(),
             "auto_glossary": parse_glossary(self.ed_auto.toPlainText()),
             "collect_names": self.chk_names.isChecked(),
@@ -2573,6 +2612,7 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self.on_worker_finished)
         self._done_count = 0
         self._fail_count = 0
+        self._session_usage: dict = {}
         self.progress.setRange(0, len(indices))
         self.progress.setValue(0)
         self.progress.setFormat(f"%v / {len(indices)}")
@@ -2604,6 +2644,8 @@ class MainWindow(QMainWindow):
         self._merge_names(extra.get("names"))
         self._update_list_item(idx)
         self._done_count += 1
+        if extra.get("usage"):
+            merge_usage(self._session_usage, extra["usage"])
         self.progress.setValue(self._done_count + self._fail_count)
         self.mark_dirty()
         n_warn = sum(1 for r in regions if r.warn)
@@ -2641,6 +2683,8 @@ class MainWindow(QMainWindow):
                 msg += f" (번역할 글자가 없어 뺀 박스 {self._skipped_boxes}개)"
         if self._fail_count:
             msg += f", 실패 {self._fail_count}장 (목록에서 마우스를 올리면 오류 내용)"
+        if getattr(self, "_session_usage", None) and self._session_usage.get("calls"):
+            msg += f" · {format_usage(self._session_usage)}"
         self.statusBar().showMessage(msg)
         self._update_buttons()
 

@@ -42,6 +42,31 @@ THINKING_LEVELS = {
     "medium": "보통",
     "high": "높음",
 }
+SERVICE_TIERS = {
+    "standard": "표준 (빠름)",
+    "flex": "Flex (50% 할인 · 지연 가능)",
+}
+
+
+def merge_usage(dst: dict, src: dict) -> None:
+    """두 usage dict를 dst에 누적한다."""
+    for k in ("prompt", "output", "thought", "cached", "calls"):
+        dst[k] = int(dst.get(k, 0)) + int(src.get(k, 0))
+
+
+def format_usage(usage: dict) -> str:
+    """토큰 사용량 요약 문자열."""
+    p = int(usage.get("prompt", 0))
+    o = int(usage.get("output", 0))
+    t = int(usage.get("thought", 0))
+    c = int(usage.get("cached", 0))
+    parts = [f"입력 {p:,}"]
+    if c:
+        parts.append(f"캐시 {c:,}")
+    parts.append(f"출력 {o:,}")
+    if t:
+        parts.append(f"사고 {t:,}")
+    return " · ".join(parts) + " 토큰"
 
 # ---------------------------------------------------------------------------
 # 데이터 구조
@@ -183,14 +208,15 @@ MODES = {
 }
 
 
-def _client(api_key: Optional[str]):
+def _client(api_key: Optional[str], service_tier: Optional[str] = None):
     from google import genai
     from google.genai import types
 
     api_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not api_key:
         raise RuntimeError("Gemini API 키가 없습니다. --api-key 옵션이나 GEMINI_API_KEY 환경변수를 설정하세요.")
-    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=180_000))
+    timeout_ms = 900_000 if (service_tier or "").strip().lower() == "flex" else 180_000
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
 
 
 def _safety_settings():
@@ -240,6 +266,38 @@ def _thinking_config(level: Optional[str]):
     return types.ThinkingConfig(thinking_level=val)
 
 
+def _service_tier_value(tier: Optional[str]):
+    """service_tier 문자열을 google.genai.types.ServiceTier 로 변환. 'standard'/빈값이면 None."""
+    norm = (tier or "").strip().lower()
+    if not norm or norm == "standard":
+        return None
+    from google.genai import types
+
+    enum_cls = getattr(types, "ServiceTier", None)
+    if enum_cls is None:
+        return None
+    if norm == "flex":
+        return enum_cls.FLEX
+    if norm == "priority":
+        return enum_cls.PRIORITY
+    return None
+
+
+def _record_usage(resp, usage_out: Optional[dict]) -> None:
+    """응답의 usage_metadata(토큰 수)를 usage_out에 누적한다."""
+    meta = getattr(resp, "usage_metadata", None)
+    if meta is None or usage_out is None:
+        return
+    entry = {
+        "prompt": int(getattr(meta, "prompt_token_count", 0) or 0),
+        "output": int(getattr(meta, "candidates_token_count", 0) or 0),
+        "thought": int(getattr(meta, "thoughts_token_count", 0) or 0),
+        "cached": int(getattr(meta, "cached_content_token_count", 0) or 0),
+        "calls": 1,
+    }
+    merge_usage(usage_out, entry)
+
+
 def _call_gemini(
     client,
     model: str,
@@ -249,12 +307,17 @@ def _call_gemini(
     log: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
     thinking_level: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    usage_out: Optional[dict] = None,
 ):
     """구조화 출력 호출 + 차단 감지 + 재시도. 차단이면 ContentBlocked (재시도 안 함)."""
     from google.genai import types
 
     use_safety = True
     use_thinking = _thinking_config(thinking_level) is not None
+    use_tier = _service_tier_value(service_tier) is not None
+    if not use_tier and (service_tier or "").strip().lower() not in ("", "standard") and log:
+        log(f"설치된 google-genai가 service_tier='{service_tier}'를 지원하지 않아 표준 요금으로 요청합니다 (1.69 이상 필요).")
     last_err: Exception | None = None
     attempt = rate_waits = 0
     while attempt < retries:
@@ -268,9 +331,14 @@ def _call_gemini(
                 tc = _thinking_config(thinking_level)
                 if tc is not None:
                     cfg["thinking_config"] = tc
+            if use_tier:
+                st = _service_tier_value(service_tier)
+                if st is not None:
+                    cfg["service_tier"] = st
             resp = client.models.generate_content(
                 model=model, contents=contents, config=types.GenerateContentConfig(**cfg)
             )
+            _record_usage(resp, usage_out)
             pf = getattr(resp, "prompt_feedback", None)
             if pf is not None and getattr(pf, "block_reason", None):
                 raise ContentBlocked(f"입력 차단 ({pf.block_reason})")
@@ -303,18 +371,31 @@ def _call_gemini(
                 if log:
                     log(f"모델({model})이 thinking_level='{thinking_level}'을 지원하지 않아 기본값으로 재시도합니다.")
                 continue
+            if use_tier and ("service_tier" in msg or "servicetier" in msg or "flex" in msg) and ("400" in msg or "invalid" in msg or "not supported" in msg or "unsupported" in msg):
+                use_tier = False
+                if log:
+                    log(f"모델({model})이 service_tier='{service_tier}'를 지원하지 않아 표준(standard)으로 재시도합니다.")
+                continue
             if "api key not valid" in msg or "api_key_invalid" in msg or "permission_denied" in msg:
                 raise RuntimeError(f"API 키 오류: {e}")
             last_err = e
-            if "429" in msg or "resource_exhausted" in msg or "rate" in msg and "limit" in msg:
-                # 속도 제한: 서버가 알려준 대기 시간(없으면 점점 길게)만큼 쉬고 다시. 일반 재시도 횟수와 별도로 최대 6번
+            if (
+                "429" in msg
+                or "resource_exhausted" in msg
+                or ("rate" in msg and "limit" in msg)
+                or "503" in msg
+                or "unavailable" in msg
+                or "overloaded" in msg
+            ):
+                # 속도 제한 / Flex 혼잡: 서버가 알려준 대기 시간(없으면 점점 길게)만큼 쉬고 다시. 최대 6번
                 rate_waits += 1
                 if rate_waits > 6:
                     break
                 m = re.search(r"retry(?:delay)?[^0-9]{0,20}(\d+(?:\.\d+)?)\s*s", msg)
                 wait = min(90.0, float(m.group(1))) if m else min(60.0, 5.0 * 2 ** (rate_waits - 1))
                 if log:
-                    log(f"요청 제한(429) — {wait:.0f}초 후 재시도 ({rate_waits}/6)…")
+                    label = "요청 제한(429)" if ("429" in msg or "resource_exhausted" in msg or "rate" in msg) else "서버 혼잡(503)"
+                    log(f"{label} — {wait:.0f}초 후 재시도 ({rate_waits}/6)…")
                 _sleep_interruptible(wait + random.uniform(0.5, 2.0), stop_event)
                 continue
             attempt += 1
@@ -352,9 +433,11 @@ def detect_and_translate(
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
     thinking_level: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    usage_out: Optional[dict] = None,
 ) -> tuple[list[Region], list[tuple[str, str]]]:
     """[페이지 모드] 이미지를 통째로 보내 (Region 목록, 고유명사 목록)을 돌려준다."""
-    client = _client(api_key)
+    client = _client(api_key, service_tier=service_tier)
     W, H = image.size
     res = _call_gemini(
         client,
@@ -365,6 +448,8 @@ def detect_and_translate(
         log=log,
         stop_event=stop_event,
         thinking_level=thinking_level,
+        service_tier=service_tier,
+        usage_out=usage_out,
     )
     res = res if isinstance(res, _PageResult) else _PageResult(**res)
     regions: list[Region] = []
@@ -473,12 +558,14 @@ def translate_crops(
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
     thinking_level: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    usage_out: Optional[dict] = None,
 ) -> tuple[list[Region], list[tuple[str, str]]]:
     """[텍스트만 모드] 글자 부분만 잘라서 번호와 함께 보낸다. 그림은 전송되지 않는다.
     GUI에서 직접 그린 새 박스를 번역할 때도 사용."""
     if not boxes:
         return [], []
-    client = _client(api_key)
+    client = _client(api_key, service_tier=service_tier)
     W, H = image.size
     contents: list = []
     for i, (x1, y1, x2, y2) in enumerate(boxes, 1):
@@ -496,7 +583,16 @@ def translate_crops(
     )
 
     res = _call_gemini(
-        client, model, contents, _CropPage, retries, log=log, stop_event=stop_event, thinking_level=thinking_level
+        client,
+        model,
+        contents,
+        _CropPage,
+        retries,
+        log=log,
+        stop_event=stop_event,
+        thinking_level=thinking_level,
+        service_tier=service_tier,
+        usage_out=usage_out,
     )
     res = res if isinstance(res, _CropPage) else _CropPage(**res)
     regions = []
@@ -523,6 +619,8 @@ def translate_text_only(
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
     thinking_level: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    usage_out: Optional[dict] = None,
 ):
     boxes = _reading_order(detect_bubbles_local(image), image.height, rtl=rtl)
     return translate_crops(
@@ -536,6 +634,8 @@ def translate_text_only(
         stop_event=stop_event,
         rtl=rtl,
         thinking_level=thinking_level,
+        service_tier=service_tier,
+        usage_out=usage_out,
     )
 
 
@@ -617,11 +717,13 @@ def translate_boxes_with_page(
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
     thinking_level: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    usage_out: Optional[dict] = None,
 ) -> tuple[list[Region], list[tuple[str, str]]]:
     """로컬 감지 박스에 번호를 그려 페이지째 보내고, 번호별 번역을 받는다."""
     if not boxes:
         return [], []
-    client = _client(api_key)
+    client = _client(api_key, service_tier=service_tier)
     W, H = image.size
     box_list = "\n".join(
         f"{i}: [{int(y1 / H * 1000)}, {int(x1 / W * 1000)}, {int(y2 / H * 1000)}, {int(x2 / W * 1000)}]"
@@ -644,6 +746,8 @@ def translate_boxes_with_page(
         log=log,
         stop_event=stop_event,
         thinking_level=thinking_level,
+        service_tier=service_tier,
+        usage_out=usage_out,
     )
     res = res if isinstance(res, _BoxPage) else _BoxPage(**res)
     regions = []
@@ -1879,6 +1983,8 @@ def translate_image(
     rtl: bool = True,
     font_map: Optional[dict[str, str]] = None,
     thinking_level: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    usage_out: Optional[dict] = None,
 ) -> tuple[Image.Image, list[Region]]:
     """mode: "auto" = 페이지 전송, 차단되면 텍스트만 / "page" = 페이지만 / "text" = 텍스트만
     detector: "gemini" = Gemini가 위치까지 찾음 / "local" = 로컬 감지 모델로 위치를 찾고 Gemini는 번역만
@@ -1928,6 +2034,8 @@ def translate_image(
                 stop_event=stop_event,
                 rtl=rtl,
                 thinking_level=thinking_level,
+                service_tier=service_tier,
+                usage_out=usage_out,
             )
             text_fn = lambda: translate_crops(
                 part,
@@ -1940,6 +2048,8 @@ def translate_image(
                 stop_event=stop_event,
                 rtl=rtl,
                 thinking_level=thinking_level,
+                service_tier=service_tier,
+                usage_out=usage_out,
             )
         else:
             if full_mask is not None:
@@ -1958,6 +2068,8 @@ def translate_image(
                 stop_event=stop_event,
                 rtl=rtl,
                 thinking_level=thinking_level,
+                service_tier=service_tier,
+                usage_out=usage_out,
             )
             text_fn = lambda: translate_text_only(
                 part,
@@ -1969,6 +2081,8 @@ def translate_image(
                 stop_event=stop_event,
                 rtl=rtl,
                 thinking_level=thinking_level,
+                service_tier=service_tier,
+                usage_out=usage_out,
             )
 
         if mode == "text":
@@ -2060,6 +2174,8 @@ def translate_regions(
     stop_event: Optional[threading.Event] = None,
     rtl: bool = True,
     thinking_level: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    usage_out: Optional[dict] = None,
 ) -> tuple[list[Region], int]:
     """[박스 기준 번역] 이미 정해진 박스(1차 스캔 + 사용자 수정)는 그대로 두고 번역만 받는다.
     박스마다 번호를 그려 페이지째 보내고, 차단되면 박스 부분만 잘라 보낸다.
@@ -2095,7 +2211,15 @@ def translate_regions(
         done_ctx = [results[i] for i in sorted(results)]
         ctx = context if not done_ctx else build_context(done_ctx)
         gl = merge_glossary(glossary, auto)
-        kw = dict(context=ctx, log=log, stop_event=stop_event, rtl=rtl, thinking_level=thinking_level)
+        kw = dict(
+            context=ctx,
+            log=log,
+            stop_event=stop_event,
+            rtl=rtl,
+            thinking_level=thinking_level,
+            service_tier=service_tier,
+            usage_out=usage_out,
+        )
         if mode == "text":
             found, names = translate_crops(part, boxes, api_key, model, gl, **kw)
         else:

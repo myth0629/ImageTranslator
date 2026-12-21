@@ -89,7 +89,7 @@ class TestWebtoonAndSplitting(unittest.TestCase):
         tall = Image.new("RGB", (200, 1000), "white")
         seen = []
 
-        def fake_det(part, api_key=None, model=None, glossary="", include_sfx=False, context="", log=None, stop_event=None, rtl=True, thinking_level=None):
+        def fake_det(part, api_key=None, model=None, glossary="", include_sfx=False, context="", log=None, stop_event=None, rtl=True, thinking_level=None, service_tier=None, usage_out=None):
             seen.append((glossary, rtl))
             if len(seen) == 1:
                 return [core.Region(10, 10, 60, 40, "ルフィ", "루피", "bubble")], [("ルフィ", "루피")]
@@ -314,6 +314,72 @@ class TestGeminiSchemaAndRetries(unittest.TestCase):
         self.assertEqual(seen_cfgs[0].thinking_config.thinking_level, types.ThinkingLevel.LOW)
         self.assertIsNone(seen_cfgs[1].thinking_config)
         self.assertTrue(any("thinking_level" in m for m in logs))
+
+    def test_service_tier_flex_fallback_and_usage_tracking(self):
+        from google.genai import types
+
+        self.assertIsNone(core._service_tier_value("standard"))
+        self.assertEqual(core._service_tier_value("flex"), types.ServiceTier.FLEX)
+
+        seen_cfgs = []
+
+        class FlexModels:
+            def __init__(self):
+                self.calls = 0
+
+            def generate_content(self, **kw):
+                self.calls += 1
+                seen_cfgs.append(kw["config"])
+                if self.calls == 1:
+                    raise RuntimeError("400 INVALID_ARGUMENT: service_tier flex not supported")
+                if self.calls == 2:
+                    raise RuntimeError("503 UNAVAILABLE: overloaded")
+
+                class Meta:
+                    prompt_token_count = 2000
+                    candidates_token_count = 500
+                    thoughts_token_count = 300
+                    cached_content_token_count = 0
+                    service_tier = "standard"
+
+                class R:
+                    prompt_feedback = None
+                    candidates = []
+                    parsed = {"ok": True}
+                    text = ""
+                    usage_metadata = Meta()
+
+                return R()
+
+        usage = {}
+        logs = []
+        client = type("C", (), {"models": FlexModels()})()
+        with mock.patch.object(core, "_sleep_interruptible"):
+            out = core._call_gemini(
+                client, "gemini-helium", ["x"], dict, log=logs.append, service_tier="flex", usage_out=usage
+            )
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(seen_cfgs[0].service_tier, types.ServiceTier.FLEX)
+        self.assertIsNone(seen_cfgs[1].service_tier)
+        self.assertEqual(usage["prompt"], 2000)
+        self.assertEqual(usage["output"], 500)
+        self.assertEqual(usage["thought"], 300)
+        self.assertEqual(usage["calls"], 1)
+        self.assertNotIn("cost_usd", usage)
+        self.assertIn("입력 2,000", core.format_usage(usage))
+        self.assertTrue(any("standard" in m for m in logs))  # 미지원 → 표준 폴백 안내
+
+    def test_flex_warns_when_sdk_lacks_service_tier(self):
+        logs = []
+
+        class M:
+            def generate_content(self, **kw):
+                return type("R", (), {"prompt_feedback": None, "candidates": [], "parsed": {"ok": 1}, "text": ""})()
+
+        client = type("C", (), {"models": M()})()
+        with mock.patch.object(core, "_service_tier_value", return_value=None):
+            core._call_gemini(client, "m", ["x"], dict, log=logs.append, service_tier="flex")
+        self.assertTrue(any("1.69" in m for m in logs))
 
 
 class TestProTypesetAndCleaning(unittest.TestCase):

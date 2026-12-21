@@ -81,6 +81,17 @@ class TestDetectAndTranslateRegions(unittest.TestCase):
         self.assertEqual([r.translation for r in got], ["번역10", "번역200"])
         self.assertEqual(names, [("ルフィ", "루피")])
 
+    def test_translate_regions_passes_service_tier_and_usage(self):
+        img = Image.new("RGB", (100, 100), "white")
+        regs = [core.Region(10, 10, 50, 50, "", "", "bubble")]
+        usage: dict = {}
+        with mock.patch.object(
+            core, "translate_boxes_with_page", return_value=([core.Region(10, 10, 50, 50, "o", "t", "bubble")], [])
+        ) as tb:
+            core.translate_regions(img, regs, "k", log=lambda m: None, service_tier="flex", usage_out=usage)
+        self.assertEqual(tb.call_args.kwargs["service_tier"], "flex")
+        self.assertIs(tb.call_args.kwargs["usage_out"], usage)
+
     def test_translate_regions_tall_image_assigns_each_box_once(self):
         img = Image.new("RGB", (200, 1200), "white")  # 세로로 긴 웹툰 → 조각으로 나뉨
         regs = [core.Region(10, 50, 60, 120, "", "", "bubble"), core.Region(10, 1000, 60, 1080, "", "", "bubble")]
