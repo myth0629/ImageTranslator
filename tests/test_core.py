@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+from unittest import mock
+
+import cv2
+import numpy as np
+from PIL import Image
+from google.genai import _transformers as genai_t
+
+import core
+
+
+class TestCoreUtilities(unittest.TestCase):
+    def test_natural_key_orders_numerically(self):
+        names = ["page10.png", "page2.png", "page1.png", "page1.jpg"]
+        self.assertEqual(sorted(names, key=core.natural_key), ["page1.jpg", "page1.png", "page2.png", "page10.png"])
+
+    def test_unique_stem_case_insensitive(self):
+        used: set[str] = set()
+        got = [core.unique_stem(n, used) for n in ["a.png", "A.jpg", "a.webp", "b.png"]]
+        self.assertEqual(got, ["a", "A_2", "a_3", "b"])
+
+    def test_parse_and_merge_glossary(self):
+        user = "ルフィ = 루피\n반말 사용\n"
+        auto = {"ルフィ": "루피(자동)", "ゾロ": "조로"}
+        self.assertEqual(core.parse_glossary(user), {"ルフィ": "루피"})
+        merged = core.merge_glossary(user, auto)
+        self.assertIn("ルフィ = 루피", merged)
+        self.assertNotIn("루피(자동)", merged)
+        self.assertIn("ゾロ = 조로", merged)
+
+    def test_build_context_skips_sfx_and_limits_lines(self):
+        regs = [core.Region(0, 0, 10, 10, f"src{i}", f"ko{i}", "bubble") for i in range(20)]
+        regs.append(core.Region(0, 0, 10, 10, "ドカン", "쾅", "sfx"))
+        ctx = core.build_context(regs, max_lines=5)
+        lines = ctx.splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertEqual(lines[-1], "src19 → ko19")
+        self.assertNotIn("ドカン", ctx)
+
+    def test_flag_suspicious(self):
+        big = core.Region(0, 0, 900, 900, "", "")
+        small = core.Region(10, 10, 100, 80, "", "")
+        core.flag_suspicious([big, small], 1000, 1000)
+        self.assertEqual(big.warn, "box_too_big")
+        self.assertEqual(small.warn, "")
+
+    def test_reading_order_rtl_and_ltr(self):
+        boxes = [(10, 10, 50, 40), (150, 10, 190, 40)]
+        self.assertEqual(core._reading_order(boxes, 200, rtl=True)[0], (150, 10, 190, 40))
+        self.assertEqual(core._reading_order(boxes, 200, rtl=False)[0], (10, 10, 50, 40))
+
+
+class TestWebtoonAndSplitting(unittest.TestCase):
+    def test_split_tall_image_blank_zero_overlap(self):
+        blank_tall = Image.new("RGB", (200, 1000), "white")
+        spans = core.split_tall_image(blank_tall, max_ratio=2.0)
+        self.assertGreaterEqual(len(spans), 2)
+        self.assertEqual(spans[0][0], 0)
+        self.assertEqual(spans[-1][1], 1000)
+        for (y0, y1), (z0, z1) in zip(spans, spans[1:]):
+            self.assertLess(y0, y1)
+            self.assertEqual(z0, y1)
+
+    def test_split_tall_image_busy_adds_overlap(self):
+        rng = np.random.RandomState(0)
+        busy = Image.fromarray(rng.randint(0, 255, (1000, 200, 3), dtype=np.uint8))
+        spans = core.split_tall_image(busy, max_ratio=2.0)
+        self.assertGreaterEqual(len(spans), 2)
+        self.assertEqual(spans[0][0], 0)
+        self.assertEqual(spans[-1][1], 1000)
+        self.assertTrue(any(z0 < y1 for (y0, y1), (z0, z1) in zip(spans, spans[1:])))
+
+    def test_merge_slice_regions_deduplicates_overlap(self):
+        existing = [core.Region(10, 480, 100, 510, "a", "가", "bubble")]
+        incoming = [
+            core.Region(10, 480, 100, 530, "a", "가_전체", "bubble"),
+            core.Region(10, 550, 100, 600, "b", "나", "bubble"),
+        ]
+        core._merge_slice_regions(existing, incoming, prev_ye=512, cur_ys=470)
+        self.assertEqual(len(existing), 2)
+        self.assertEqual(existing[0].translation, "가_전체")
+        self.assertEqual(existing[1].translation, "나")
+
+    def test_translate_image_propagates_names_between_slices(self):
+        tall = Image.new("RGB", (200, 1000), "white")
+        seen = []
+
+        def fake_det(part, api_key=None, model=None, glossary="", include_sfx=False, context="", log=None, stop_event=None, rtl=True):
+            seen.append((glossary, rtl))
+            if len(seen) == 1:
+                return [core.Region(10, 10, 60, 40, "ルフィ", "루피", "bubble")], [("ルフィ", "루피")]
+            return [], []
+
+        with mock.patch.object(core, "detect_and_translate", side_effect=fake_det):
+            out, regs = core.translate_image(tall, api_key="k", local_mask=False, rtl=False, log=lambda *_: None)
+        self.assertEqual(out.size, tall.size)
+        self.assertEqual(len(regs), 1)
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertIn("ルフィ = 루피", seen[1][0])
+        self.assertTrue(all(rtl is False for _, rtl in seen))
+
+
+class TestCleanAndTypeset(unittest.TestCase):
+    def setUp(self):
+        self.font_path = core.find_korean_font()
+
+    def test_clean_text_white_and_pastel_and_noisy_and_mismatched_mask(self):
+        # White box
+        white = np.full((100, 160, 3), 255, dtype=np.uint8)
+        cv2.putText(white, "A", (50, 65), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 4)
+        rw = core.Region(30, 20, 110, 80, "A", "가", "bubble")
+        core.clean_text(white, [rw], text_mask=np.zeros((5, 5), dtype=np.uint8))
+        self.assertEqual(rw.warn, "")
+
+        # Pastel narration box
+        pastel = np.full((120, 200, 3), (240, 210, 170), dtype=np.uint8)
+        cv2.putText(pastel, "HI", (55, 75), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (20, 20, 20), 4)
+        rp = core.Region(35, 30, 130, 90, "HI", "안녕", "narration")
+        cleaned_p = core.clean_text(pastel, [rp])
+        self.assertEqual(rp.warn, "")
+        self.assertLess(np.abs(cleaned_p[60, 75].astype(int) - np.array([240, 210, 170])).max(), 10)
+
+        # Noisy artwork flagged art_text
+        noisy = np.random.RandomState(0).randint(60, 190, (120, 200, 3), dtype=np.uint8)
+        rn = core.Region(20, 20, 100, 60, "a", "b", "bubble")
+        core.clean_text(noisy, [rn])
+        self.assertEqual(rn.warn, "art_text")
+
+    def test_typeset_skips_warn_and_empty(self):
+        base = np.full((120, 200, 3), 255, dtype=np.uint8)
+        regs = [
+            core.Region(10, 10, 100, 50, "a", "번역1", "bubble", warn="art_text"),
+            core.Region(10, 60, 100, 100, "b", "번역2", "sfx", warn="erase_too_wide"),
+            core.Region(110, 10, 190, 50, "c", "번역3", "bubble", warn="box_too_big"),
+            core.Region(110, 60, 190, 100, "d", "", "bubble"),
+        ]
+        out = np.asarray(core.typeset(base, regs, self.font_path))
+        self.assertTrue(np.array_equal(out, base[:, :, ::-1]))
+
+    def test_typeset_skips_bubble_area_when_lobe_succeeds(self):
+        oval = np.full((240, 320, 3), 255, dtype=np.uint8)
+        cv2.ellipse(oval, (160, 120), (110, 70), 0, 0, 360, (0, 0, 0), 4)
+        reg = core.Region(100, 80, 220, 160, "test", "안녕하세요", "bubble", glyph_size=28)
+        with mock.patch.object(core, "_bubble_area", side_effect=AssertionError("should not call _bubble_area")):
+            img = core.typeset(oval, [reg], self.font_path)
+        self.assertEqual(img.size, (320, 240))
+
+    def test_bubble_lobe_solid_white_no_overflow(self):
+        solid = np.full((200, 200), 255, dtype=np.uint8)
+        reg = core.Region(40, 40, 120, 100, "a", "b", "bubble")
+        self.assertIsNone(core._bubble_lobe(solid, reg))
+
+    def test_wrap_and_fit_with_stroke_margin(self):
+        f = core._font(self.font_path, 16)
+        lines = core._wrap("가나다 라마바 사아자", f, 80, allow_break=True)
+        self.assertTrue(lines and len(lines) >= 2)
+        s_thin, _ = core._fit("가나다라마바사", self.font_path, 120, 40, 30, stroke_fn=lambda s: 0)
+        s_thick, l_thick = core._fit("가나다라마바사", self.font_path, 120, 40, 30, stroke_fn=lambda s: max(4, s // 4))
+        self.assertLessEqual(s_thick, s_thin)
+        ft = core._font(self.font_path, s_thick)
+        sw = max(4, s_thick // 4)
+        self.assertLessEqual(max(ft.getlength(l) for l in l_thick) + 2 * sw, 120 * 1.04)
+
+    def test_render_cache_restores_warn(self):
+        cache = {}
+        noisy = np.random.RandomState(0).randint(60, 190, (120, 200, 3), dtype=np.uint8)
+        pil_noisy = Image.fromarray(noisy)
+        r1 = core.Region(20, 20, 100, 60, "a", "b", "bubble")
+        core.render(pil_noisy, [r1], font_path=self.font_path, cache=cache)
+        self.assertEqual(r1.warn, "art_text")
+        r2 = core.Region(20, 20, 100, 60, "a", "수정", "bubble")
+        core.render(pil_noisy, [r2], font_path=self.font_path, cache=cache)
+        self.assertEqual(r2.warn, "art_text")
+
+    def test_region_mask_and_bubble_area_oob_safe(self):
+        gray = np.full((100, 100), 255, dtype=np.uint8)
+        m, *_ = core._region_text_mask(gray, core.Region(150, 150, 200, 200, "", ""))
+        self.assertEqual(m.size, 0)
+        self.assertEqual(core._bubble_area(gray, core.Region(150, 150, 200, 200, "", "", "bubble")), (150, 150, 200, 200))
+
+
+class TestGeminiSchemaAndRetries(unittest.TestCase):
+    def test_literal_schema_enums(self):
+        for cls in (core._GeminiRegion, core._BoxResult, core._CropResult):
+            s = genai_t.t_schema(None, cls)
+            self.assertEqual(s.properties["kind"].enum, ["bubble", "narration", "sfx", "sign"])
+
+    def test_sleep_interruptible(self):
+        ev = threading.Event()
+        ev.set()
+        t0 = time.monotonic()
+        with self.assertRaises(InterruptedError):
+            core._sleep_interruptible(60, ev)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_call_gemini_max_tokens_and_429_cap(self):
+        class TruncModels:
+            def __init__(self):
+                self.calls = 0
+
+            def generate_content(self, **kw):
+                self.calls += 1
+
+                class Cand:
+                    finish_reason = "MAX_TOKENS"
+
+                class R:
+                    prompt_feedback = None
+                    candidates = [Cand()]
+                    parsed = None
+                    text = '{"items": ['
+
+                return R()
+
+        tc = type("C", (), {"models": TruncModels()})()
+        with self.assertRaises(core.OutputTruncated):
+            core._call_gemini(tc, "m", ["x"], core._PageResult)
+        self.assertEqual(tc.models.calls, 1)
+
+        class RateModels:
+            def __init__(self):
+                self.calls = 0
+
+            def generate_content(self, **kw):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED retryDelay: . s")
+                if self.calls == 2:
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED retryDelay: 999s")
+
+                class R:
+                    prompt_feedback = None
+                    candidates = []
+                    parsed = {"ok": True}
+                    text = ""
+
+                return R()
+
+        waits = []
+        logs = []
+        rc = type("C", (), {"models": RateModels()})()
+        with mock.patch.object(core, "_sleep_interruptible", side_effect=lambda s, e=None: waits.append(s)):
+            out = core._call_gemini(rc, "m", ["x"], dict, log=logs.append)
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(len(waits), 2)
+        self.assertLess(waits[0], 10)
+        self.assertLessEqual(waits[1], 92.5)
+        self.assertTrue(any("429" in m for m in logs))
+
+    def test_duplicate_ids_and_kind_preserved(self):
+        img = Image.new("RGB", (200, 200), "white")
+        boxes = [(10, 10, 60, 60), (80, 10, 130, 60)]
+        crop_res = core._CropPage(
+            items=[
+                core._CropResult(id=1, original="a", translation="첫번째", kind="narration"),
+                core._CropResult(id=1, original="a2", translation="중복", kind="bubble"),
+                core._CropResult(id=2, original="b", translation="두번째", kind="sign"),
+            ]
+        )
+        with mock.patch.object(core, "_client", return_value=object()), mock.patch.object(core, "_call_gemini", return_value=crop_res):
+            regs, _ = core.translate_crops(img, boxes, api_key="k", rtl=False)
+        self.assertEqual([(r.translation, r.kind) for r in regs], [("첫번째", "narration"), ("두번째", "sign")])
+
+        box_res = core._BoxPage(
+            items=[
+                core._BoxResult(id=1, original="a", translation="하나", kind="narration"),
+                core._BoxResult(id=1, original="a2", translation="중복", kind="bubble"),
+                core._BoxResult(id=2, original="b", translation="둘", kind="sfx"),
+            ]
+        )
+        with mock.patch.object(core, "_client", return_value=object()), mock.patch.object(core, "_call_gemini", return_value=box_res):
+            no_sfx, _ = core.translate_boxes_with_page(img, boxes, api_key="k", include_sfx=False, rtl=False)
+            with_sfx, _ = core.translate_boxes_with_page(img, boxes, api_key="k", include_sfx=True, rtl=False)
+        self.assertEqual([(r.translation, r.kind) for r in no_sfx], [("하나", "narration")])
+        self.assertEqual([(r.translation, r.kind) for r in with_sfx], [("하나", "narration"), ("둘", "sfx")])
+
+
+if __name__ == "__main__":
+    unittest.main()

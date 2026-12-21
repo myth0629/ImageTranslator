@@ -13,7 +13,19 @@ from pathlib import Path
 import gradio as gr
 from PIL import Image
 
-from core import DEFAULT_MODEL, MODEL_CHOICES, MODES, Region, render, save_regions, translate_image, unique_stem
+from core import (
+    DEFAULT_MODEL,
+    MODEL_CHOICES,
+    MODES,
+    Region,
+    build_context,
+    merge_glossary,
+    natural_key,
+    render,
+    save_regions,
+    translate_image,
+    unique_stem,
+)
 
 HEADERS = ["페이지", "번호", "종류", "원문", "번역 (수정 가능)"]
 _VALID_KINDS = {"bubble", "narration", "sfx", "sign"}
@@ -26,12 +38,6 @@ def _cleanup_temp_dirs() -> None:
 
 
 atexit.register(_cleanup_temp_dirs)
-
-
-def _natural_key(name: str):
-    import re
-
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
 
 
 def _pack(pages: list[dict], outputs: list[Image.Image]) -> str:
@@ -61,14 +67,25 @@ def _table(pages: list[dict]) -> list[list]:
     return rows
 
 
-def run(files, api_key, model, glossary, sfx, mode="auto", detector="gemini", lama=False, progress=gr.Progress()):
+def run(
+    files,
+    api_key,
+    model,
+    glossary,
+    sfx,
+    mode="auto",
+    detector="gemini",
+    lama=False,
+    direction="rtl",
+    progress=gr.Progress(),
+):
     if not files:
         raise gr.Error("이미지를 올려 주세요.")
     api_key = (api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
     if not api_key:
         raise gr.Error("Gemini API 키를 입력하거나 GEMINI_API_KEY 환경변수를 설정하세요.")
 
-    paths = sorted((f if isinstance(f, str) else f.name for f in files), key=lambda p: _natural_key(Path(p).name))
+    paths = sorted((f if isinstance(f, str) else f.name for f in files), key=lambda p: natural_key(Path(p).name))
     if detector == "local" or lama:
         import models
 
@@ -76,26 +93,37 @@ def run(files, api_key, model, glossary, sfx, mode="auto", detector="gemini", la
             progress(0, desc=f"{models.MODELS[k]['label']} 다운로드 중…")
             models.ensure(k)
     pages, outputs = [], []
+    auto_names: dict[str, str] = {}
+    prev_regions: list[Region] = []
     for i, path in enumerate(paths):
         progress(i / len(paths), desc=f"{i + 1}/{len(paths)} 번역 중: {Path(path).name}")
         with Image.open(path) as im:
             img = im.convert("RGB")
         masks: list = []
+        names: list = []
+        ctx = build_context(prev_regions)
+        gl = merge_glossary(glossary, auto_names)
         try:
             out, regions = translate_image(
                 img,
                 api_key,
                 model,
-                glossary,
+                gl,
                 sfx,
                 log=lambda *_: None,
                 mode=mode,
+                context=ctx,
+                names_out=names,
                 detector=detector,
                 use_lama=lama,
                 mask_out=masks,
+                rtl=(direction == "rtl"),
             )
         except Exception as e:
             raise gr.Error(f"{Path(path).name} 처리 실패: {e}")
+        prev_regions = regions
+        for k, v in names:
+            auto_names.setdefault(k, v)
         pages.append(
             {
                 "path": path,
@@ -160,6 +188,11 @@ with gr.Blocks(title="만화 자동 번역기") as demo:
                 placeholder="예)\nルフィ = 루피\n주인공은 반말, 선생님은 존댓말\n학원 코미디물",
             )
             mode = gr.Dropdown([(v, k) for k, v in MODES.items()], value="auto", label="전송 방식")
+            direction = gr.Dropdown(
+                [("오른쪽 → 왼쪽 (일본 만화)", "rtl"), ("왼쪽 → 오른쪽 (웹툰·영미·중국)", "ltr")],
+                value="rtl",
+                label="읽기 방향",
+            )
             detector = gr.Dropdown([("Gemini가 찾기", "gemini"), ("로컬 감지 모델 (정확, 95MB)", "local")], value="gemini", label="위치 찾기")
             lama = gr.Checkbox(label="LaMa로 그림 위 글자 지우기 (208MB)", value=False)
             sfx = gr.Checkbox(label="효과음(그림 위 글자)도 번역", value=False)
@@ -172,7 +205,11 @@ with gr.Blocks(title="만화 자동 번역기") as demo:
     table = gr.Dataframe(headers=HEADERS, interactive=True, wrap=True, column_widths=["6%", "6%", "10%", "34%", "44%"])
     rerender_btn = gr.Button("수정 반영해서 다시 그리기")
 
-    run_btn.click(run, [files, api_key, model, glossary, sfx, mode, detector, lama], [gallery, table, download, pages_state])
+    run_btn.click(
+        run,
+        [files, api_key, model, glossary, sfx, mode, detector, lama, direction],
+        [gallery, table, download, pages_state],
+    )
     rerender_btn.click(rerender, [table, pages_state, lama], [gallery, download, pages_state])
 
 

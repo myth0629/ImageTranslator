@@ -18,7 +18,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Literal, Optional
 
 import cv2
 import numpy as np
@@ -40,6 +40,10 @@ MODEL_CHOICES = [
 # ---------------------------------------------------------------------------
 
 
+VALID_KINDS = ("bubble", "narration", "sfx", "sign")
+KindType = Literal["bubble", "narration", "sfx", "sign"]
+
+
 class _GeminiRegion(BaseModel):
     """Gemini 구조화 출력 스키마"""
 
@@ -48,7 +52,7 @@ class _GeminiRegion(BaseModel):
     )
     original: str = Field(description="the source text exactly as written")
     translation: str = Field(description="natural Korean translation")
-    kind: str = Field(description="one of: bubble, narration, sfx, sign")
+    kind: KindType = Field(description="one of: bubble, narration, sfx, sign")
 
 
 @dataclass
@@ -99,6 +103,7 @@ PROMPT = """You are a professional comic/manga translator and letterer working i
 Find every piece of readable text in this comic page image:
 speech bubbles, thought bubbles, narration boxes, and handwritten side text{sfx_clause}.
 The source language may be Japanese, Chinese, English or anything else.
+{order_clause}
 
 Return "items", one per text item:
 - box_2d: [ymin, xmin, ymax, xmax] normalized to 0-1000. Enclose ONLY the text glyphs tightly
@@ -123,6 +128,12 @@ Rules:
 {context_clause}{glossary_clause}"""
 
 
+def _order_clause(rtl: bool) -> str:
+    if rtl:
+        return "Reading order is right-to-left (Japanese manga; read vertical text top-to-bottom, right-to-left)."
+    return "Reading order is left-to-right, top-to-bottom (webtoon / Korean / Chinese / Western comics)."
+
+
 def _glossary_clause(glossary: str) -> str:
     if not glossary or not glossary.strip():
         return ""
@@ -138,15 +149,22 @@ def _context_clause(context: str) -> str:
     )
 
 
-def _build_prompt(glossary: str, include_sfx: bool, context: str = "") -> str:
+def _build_prompt(glossary: str, include_sfx: bool, context: str = "", rtl: bool = True) -> str:
     sfx = ", and sound effects (SFX) drawn in the art" if include_sfx else " (ignore sound effects drawn in the art)"
     return PROMPT.format(
-        sfx_clause=sfx, context_clause=_context_clause(context), glossary_clause=_glossary_clause(glossary)
+        sfx_clause=sfx,
+        order_clause=_order_clause(rtl),
+        context_clause=_context_clause(context),
+        glossary_clause=_glossary_clause(glossary),
     )
 
 
 class ContentBlocked(RuntimeError):
     """Gemini 안전 필터에 걸려 응답이 차단됨"""
+
+
+class OutputTruncated(RuntimeError):
+    """응답이 최대 토큰 제한에 도달해 잘림"""
 
 
 MODES = {
@@ -222,12 +240,20 @@ def _call_gemini(
             fr = str(getattr(cand, "finish_reason", "") or "").split(".")[-1]
             if fr in _BLOCK_FINISH:
                 raise ContentBlocked(f"응답 차단 ({fr})")
+            if fr == "MAX_TOKENS":
+                if resp.parsed is not None:
+                    if log:
+                        log("응답이 최대 토큰 제한(MAX_TOKENS)에 도달했습니다. 일부 대사가 누락될 수 있습니다.")
+                    return resp.parsed
+                raise OutputTruncated(
+                    "응답이 최대 토큰 제한(MAX_TOKENS)으로 잘렸습니다. 이미지가 너무 길거나 대사가 많습니다."
+                )
             if resp.parsed is not None:
                 return resp.parsed
             if not resp.text:
                 raise ContentBlocked("응답이 비어 있음 (필터에 걸렸을 가능성)")
             return schema(**json.loads(resp.text)) if isinstance(schema, type) else json.loads(resp.text)
-        except (ContentBlocked, InterruptedError):
+        except (ContentBlocked, InterruptedError, OutputTruncated):
             raise
         except Exception as e:
             msg = str(e).lower()
@@ -281,6 +307,7 @@ def detect_and_translate(
     context: str = "",
     log: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    rtl: bool = True,
 ) -> tuple[list[Region], list[tuple[str, str]]]:
     """[페이지 모드] 이미지를 통째로 보내 (Region 목록, 고유명사 목록)을 돌려준다."""
     client = _client(api_key)
@@ -288,7 +315,7 @@ def detect_and_translate(
     res = _call_gemini(
         client,
         model,
-        [_jpeg_part(image), _build_prompt(glossary, include_sfx, context)],
+        [_jpeg_part(image), _build_prompt(glossary, include_sfx, context, rtl=rtl)],
         _PageResult,
         retries,
         log=log,
@@ -367,6 +394,7 @@ class _CropResult(BaseModel):
     id: int
     original: str
     translation: str
+    kind: KindType = Field(default="bubble", description="one of: bubble, narration, sfx, sign")
 
 
 class _CropPage(BaseModel):
@@ -376,11 +404,13 @@ class _CropPage(BaseModel):
 
 CROP_PROMPT = """You are a professional comic/manga translator working into Korean.
 The images above are text crops cut out of ONE comic page, numbered in approximate reading order.
+{order_clause}
 Return "items", one per numbered crop with the same id:
-- original: transcribe the text exactly (vertical Japanese is read top-to-bottom, right-to-left).
+- original: transcribe the text exactly (read vertical Japanese top-to-bottom, right-to-left).
 - translation: natural, fluent Korean like a good Korean scanlation team would write.
   Treat all crops as one continuous conversation so the dialogue flows, keep speech levels (반말/존댓말)
   consistent, keep it concise enough to fit the same bubble, no notes, brackets or "/" separators.
+- kind: "bubble", "narration", "sfx", or "sign".
 - If a crop contains no readable text, or the text is already Korean, return an empty translation.
 Also return "names": proper nouns in these crops with the Korean rendering you used.
 {context_clause}{glossary_clause}"""
@@ -396,6 +426,7 @@ def translate_crops(
     context: str = "",
     log: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    rtl: bool = True,
 ) -> tuple[list[Region], list[tuple[str, str]]]:
     """[텍스트만 모드] 글자 부분만 잘라서 번호와 함께 보낸다. 그림은 전송되지 않는다.
     GUI에서 직접 그린 새 박스를 번역할 때도 사용."""
@@ -411,16 +442,26 @@ def translate_crops(
             crop = crop.resize((crop.width * 2, crop.height * 2), Image.LANCZOS)
         contents += [f"[{i}]", _jpeg_part(crop)]
     contents.append(
-        CROP_PROMPT.format(context_clause=_context_clause(context), glossary_clause=_glossary_clause(glossary))
+        CROP_PROMPT.format(
+            order_clause=_order_clause(rtl),
+            context_clause=_context_clause(context),
+            glossary_clause=_glossary_clause(glossary),
+        )
     )
 
     res = _call_gemini(client, model, contents, _CropPage, retries, log=log, stop_event=stop_event)
     res = res if isinstance(res, _CropPage) else _CropPage(**res)
     regions = []
+    seen_ids: set[int] = set()
     for it in res.items:
+        if it.id in seen_ids:
+            continue
         if 1 <= it.id <= len(boxes) and it.translation.strip():
+            seen_ids.add(it.id)
             x1, y1, x2, y2 = boxes[it.id - 1]
-            regions.append(Region(x1, y1, x2, y2, it.original, it.translation.strip(), "bubble"))
+            raw_kind = str(it.kind or "bubble").strip().lower()
+            kind = raw_kind if raw_kind in VALID_KINDS else "bubble"
+            regions.append(Region(x1, y1, x2, y2, it.original, it.translation.strip(), kind))
     return regions, _names(res.names)
 
 
@@ -432,9 +473,12 @@ def translate_text_only(
     context="",
     log: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    rtl: bool = True,
 ):
-    boxes = _reading_order(detect_bubbles_local(image), image.height)
-    return translate_crops(image, boxes, api_key, model, glossary, context=context, log=log, stop_event=stop_event)
+    boxes = _reading_order(detect_bubbles_local(image), image.height, rtl=rtl)
+    return translate_crops(
+        image, boxes, api_key, model, glossary, context=context, log=log, stop_event=stop_event, rtl=rtl
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +490,7 @@ class _BoxResult(BaseModel):
     id: int
     original: str
     translation: str
-    kind: str = Field(description="one of: bubble, narration, sfx, sign")
+    kind: KindType = Field(description="one of: bubble, narration, sfx, sign")
 
 
 class _BoxPage(BaseModel):
@@ -457,6 +501,7 @@ class _BoxPage(BaseModel):
 BOX_PROMPT = """You are a professional comic/manga translator and letterer working into Korean.
 
 A text detector has marked the text on this comic page with numbered red boxes.
+{order_clause}
 Their positions, as [ymin, xmin, ymax, xmax] normalized to 0-1000, are:
 {box_list}
 
@@ -512,6 +557,7 @@ def translate_boxes_with_page(
     context: str = "",
     log: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    rtl: bool = True,
 ) -> tuple[list[Region], list[tuple[str, str]]]:
     """로컬 감지 박스에 번호를 그려 페이지째 보내고, 번호별 번역을 받는다."""
     if not boxes:
@@ -524,6 +570,7 @@ def translate_boxes_with_page(
     )
     sfx = "" if include_sfx else '\n- For sound effects drawn in the art (kind "sfx"), return an empty translation.'
     prompt = BOX_PROMPT.format(
+        order_clause=_order_clause(rtl),
         box_list=box_list,
         sfx_clause=sfx,
         context_clause=_context_clause(context),
@@ -534,9 +581,14 @@ def translate_boxes_with_page(
     )
     res = res if isinstance(res, _BoxPage) else _BoxPage(**res)
     regions = []
+    seen_ids: set[int] = set()
     for it in res.items:
-        kind = (it.kind or "bubble").strip().lower()
+        if it.id in seen_ids:
+            continue
+        raw_kind = str(it.kind or "bubble").strip().lower()
+        kind = raw_kind if raw_kind in VALID_KINDS else "bubble"
         if 1 <= it.id <= len(boxes) and it.translation.strip() and (include_sfx or kind != "sfx"):
+            seen_ids.add(it.id)
             x1, y1, x2, y2 = boxes[it.id - 1]
             regions.append(Region(x1, y1, x2, y2, it.original, it.translation.strip(), kind))
     return regions, _names(res.names)
@@ -596,7 +648,7 @@ def split_tall_image(img: Image.Image, max_ratio: float = 2.0) -> list[tuple[int
     padded = np.pad(row_std, (win // 2, win // 2), mode="edge")
     blank_score = np.lib.stride_tricks.sliding_window_view(padded, win).max(axis=1)
 
-    cuts = [0]
+    cuts: list[tuple[int, bool]] = []
     pos = 0
     while H - pos > chunk * 1.25:
         target = pos + chunk
@@ -605,10 +657,45 @@ def split_tall_image(img: Image.Image, max_ratio: float = 2.0) -> list[tuple[int
         idx = np.arange(lo, hi)
         cost = blank_score[lo:hi] + 8.0 * np.abs(idx - target) / chunk
         cut = int(lo + np.argmin(cost))
-        cuts.append(cut)
+        cuts.append((cut, bool(blank_score[cut] > 5.0)))
         pos = cut
-    cuts.append(H)
-    return list(zip(cuts[:-1], cuts[1:]))
+
+    ov = min(int(W * 0.12), int(chunk * 0.15))
+    half = ov // 2
+    spans: list[tuple[int, int]] = []
+    prev_start = 0
+    for cut, needs_overlap in cuts:
+        ye = min(H, cut + half) if needs_overlap else cut
+        if ye > prev_start:
+            spans.append((prev_start, ye))
+        prev_start = max(0, cut - half) if needs_overlap else cut
+    if H > prev_start:
+        spans.append((prev_start, H))
+    return spans or [(0, H)]
+
+
+def _merge_slice_regions(existing: list[Region], incoming: list[Region], prev_ye: int, cur_ys: int) -> None:
+    """겹치는 웹툰 분할 구간에서 중복 감지된 박스를 병합한다."""
+    if cur_ys >= prev_ye:
+        existing.extend(incoming)
+        return
+    for r in incoming:
+        match_idx = -1
+        for idx, e in enumerate(existing):
+            if e.y2 <= cur_ys:
+                continue
+            ix = min(r.x2, e.x2) - max(r.x1, e.x1)
+            iy = min(r.y2, e.y2) - max(r.y1, e.y1)
+            if ix > 0 and iy > 0 and ix * iy > 0.4 * max(1, min(r.w * r.h, e.w * e.h)):
+                match_idx = idx
+                break
+        if match_idx < 0:
+            existing.append(r)
+        else:
+            e = existing[match_idx]
+            prev_clipped = e.y2 >= prev_ye - 4 and r.y1 > cur_ys + 4
+            if prev_clipped or r.w * r.h > e.w * e.h:
+                existing[match_idx] = r
 
 
 # ---------------------------------------------------------------------------
@@ -722,12 +809,16 @@ def clean_text(
         crop = out[y1:y2, x1:x2]
         non_text = crop[m == 0]
         nt_gray = gray[y1:y2, x1:x2][m == 0]
-        # 말풍선 배경 = 균일하고, 밝거나(흰 말풍선) 아주 어두움(검은 말풍선). 중간 톤 그림은 말풍선으로 보지 않음
-        flat = (
-            len(non_text) > 0
-            and float(non_text.std(axis=0).max()) < 14
-            and (float(np.median(nt_gray)) > 205 or float(np.median(nt_gray)) < 40)
-        )
+        # 말풍선/나레이션 배경 = 균일한 단색(흰/검은 말풍선, 컬러/파스텔 나레이션 박스 포함)
+        if len(non_text) > 0:
+            max_std = float(non_text.std(axis=0).max())
+            med_gray = float(np.median(nt_gray))
+            flat = max_std < 14 and (med_gray > 205 or med_gray < 40)
+            if not flat and len(non_text) >= 0.25 * m.size and max_std < 8:
+                spread = float((np.percentile(non_text, 90, axis=0) - np.percentile(non_text, 10, axis=0)).max())
+                flat = spread < 15
+        else:
+            flat = False
         if flat:
             # 말풍선처럼 배경이 균일하면 배경색으로 바로 채움 (가장 깔끔)
             color = np.median(non_text, axis=0).astype(np.uint8)
@@ -851,7 +942,19 @@ def _wrap(text: str, font: ImageFont.FreeTypeFont, max_w: int, allow_break: bool
     return lines or [""]
 
 
-def _fit(text: str, font_path: str, box_w: int, box_h: int, max_size: int, min_size: int = 10):
+def _stroke_width(size: int, bg: float, kind: str) -> int:
+    return max(2, size // 7) if kind in ("sfx", "sign") or bg < 200 else max(1, size // 12)
+
+
+def _fit(
+    text: str,
+    font_path: str,
+    box_w: int,
+    box_h: int,
+    max_size: int,
+    min_size: int = 10,
+    stroke_fn: Optional[Callable[[int], int]] = None,
+):
     """박스에 들어가는 가장 큰 글자 크기와 줄 목록을 이진 탐색으로 찾는다.
     먼저 어절을 쪼개지 않는 배치를 찾고, 없을 때만 글자 단위 줄바꿈을 허용한다."""
     best = None
@@ -860,11 +963,14 @@ def _fit(text: str, font_path: str, box_w: int, box_h: int, max_size: int, min_s
         while lo <= hi:
             size = (lo + hi) // 2
             f = _font(font_path, size)
-            lines = _wrap(text, f, box_w, allow_break)
+            sw = stroke_fn(size) if stroke_fn else 0
+            eff_w = max(1, box_w - 2 * sw)
+            lh = max(int(size * 1.18), size + 2 * sw)
+            lines = _wrap(text, f, eff_w, allow_break)
             ok = False
             if lines is not None:
-                total_h = int(size * 1.18) * len(lines)
-                ok = total_h <= box_h and max(f.getlength(l) for l in lines) <= box_w * 1.04
+                total_h = lh * len(lines)
+                ok = total_h <= box_h and max(f.getlength(l) for l in lines) + 2 * sw <= box_w * 1.04
             if ok:
                 best = (size, lines)
                 lo = size + 1
@@ -874,7 +980,8 @@ def _fit(text: str, font_path: str, box_w: int, box_h: int, max_size: int, min_s
             break
     if best is None:  # 최소 크기로도 안 들어가면 그냥 최소 크기로 그림
         f = _font(font_path, min_size)
-        best = (min_size, _wrap(text, f, box_w, True))
+        sw = stroke_fn(min_size) if stroke_fn else 0
+        best = (min_size, _wrap(text, f, max(1, box_w - 2 * sw), True))
     return best
 
 
@@ -974,7 +1081,7 @@ def _bubble_lobe(clean_gray: np.ndarray, r: Region, others: Optional[list] = Non
 
     dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
     dmax = float(dist[by1:by2, bx1:bx2].max())
-    if dmax < 4:
+    if not (mask == 0).any() or not np.isfinite(dmax) or dmax < 4 or dmax > max(h, w):
         return None
     T = 0.45 * dmax
     n, lab = cv2.connectedComponents((dist > T).astype(np.uint8))
@@ -1056,27 +1163,34 @@ def _wrap_var(text: str, font, widths: list[int], allow_break: bool) -> Optional
     return lines
 
 
-def _layout_shape(text, font, inner, cx, cy, lh, allow_break):
+def _layout_shape(text, font, inner, cx, cy, lh, allow_break, stroke_w: int = 0):
     max_n = max(1, inner.shape[0] // lh)
     for n in range(1, max_n + 1):
         top = cy - n * lh / 2
         spans = [_span(inner, top + i * lh, lh, cx) for i in range(n)]
         if any(sp is None for sp in spans):
             continue
-        lines = _wrap_var(text, font, [sp[1] for sp in spans], allow_break)
+        lines = _wrap_var(text, font, [max(1, sp[1] - 2 * stroke_w) for sp in spans], allow_break)
         if lines is None:
             continue
         if len(lines) < n:  # 줄이 덜 필요하면 다시 가운데 정렬
             m = len(lines)
             top2 = cy - m * lh / 2
             sp2 = [_span(inner, top2 + i * lh, lh, cx) for i in range(m)]
-            if all(sp is not None and font.getlength(l) <= sp[1] * 1.04 for sp, l in zip(sp2, lines)):
+            if all(sp is not None and font.getlength(l) + 2 * stroke_w <= sp[1] * 1.04 for sp, l in zip(sp2, lines)):
                 top, spans = top2, sp2
         return [(l, spans[i][0], top + i * lh + lh / 2) for i, l in enumerate(lines)]
     return None
 
 
-def _fit_shape(text: str, font_path: str, inner: np.ndarray, max_size: int, min_size: int = 10):
+def _fit_shape(
+    text: str,
+    font_path: str,
+    inner: np.ndarray,
+    max_size: int,
+    min_size: int = 10,
+    stroke_fn: Optional[Callable[[int], int]] = None,
+):
     ys, xs = np.nonzero(inner)
     if len(xs) == 0:
         return None
@@ -1087,7 +1201,9 @@ def _fit_shape(text: str, font_path: str, inner: np.ndarray, max_size: int, min_
         while lo <= hi:
             size = (lo + hi) // 2
             f = _font(font_path, size)
-            placed = _layout_shape(text, f, inner, cx, cy, int(size * 1.18), allow_break)
+            sw = stroke_fn(size) if stroke_fn else 0
+            lh = max(int(size * 1.18), size + 2 * sw)
+            placed = _layout_shape(text, f, inner, cx, cy, lh, allow_break, stroke_w=sw)
             if placed:
                 best = (size, placed)
                 lo = size + 1
@@ -1109,19 +1225,10 @@ def typeset(clean_bgr: np.ndarray, regions: list[Region], font_path: str) -> Ima
             continue  # 원문을 지우지 않은 경고 항목(box_too_big/art_text/erase_too_wide)은 원본 그대로 유지
         if not r.translation.strip():
             continue  # 번역문이 비어 있으면 원문만 지우고 아무것도 쓰지 않음
-        x1, y1, x2, y2 = _bubble_area(clean_gray, r)
-        if r.kind == "sfx":  # 효과음은 원문보다 살짝 넓게 써도 자연스러움
-            ex, ey = int(r.w * 0.15), int(r.h * 0.15)
-            x1, y1 = max(0, x1 - ex), max(0, y1 - ey)
-            x2, y2 = min(W, x2 + ex), min(clean_gray.shape[0], y2 + ey)
-        pad = 2
-        bw, bh = max(8, x2 - x1 - 2 * pad), max(8, y2 - y1 - 2 * pad)
 
         mult = 1.25 if r.kind == "bubble" else 1.0
-        cap = r.glyph_size * mult if r.glyph_size else W / 22
-        cap = int(min(cap, W / 14))
-        if r.kind == "sfx":
-            cap = int(min(bh, W / 8))
+        base_cap = r.glyph_size * mult if r.glyph_size else W / 22
+        cap = int(min(base_cap, W / 14))
 
         # 1순위: 말풍선 실제 모양에 맞춰 줄마다 폭을 다르게 배치
         others = [(o.x1, o.y1, o.x2, o.y2) for o in regions if o is not r]
@@ -1130,30 +1237,42 @@ def typeset(clean_bgr: np.ndarray, regions: list[Region], font_path: str) -> Ima
             lmask, ox, oy, dmax = lobe
             margin = max(2, int(0.12 * dmax))
             inner = cv2.erode(lmask, np.ones((2 * margin + 1, 2 * margin + 1), np.uint8))
-            shaped = _fit_shape(r.translation, font_path, inner, max_size=max(cap, 12))
+            region = clean_gray[oy : oy + lmask.shape[0], ox : ox + lmask.shape[1]][lmask > 0]
+            bg = float(np.median(region)) if region.size else 255
+            stroke_fn = lambda s, b=bg, k=r.kind: _stroke_width(s, b, k)
+            shaped = _fit_shape(r.translation, font_path, inner, max_size=max(cap, 12), stroke_fn=stroke_fn)
             if shaped:
                 size, placed = shaped
                 f = _font(font_path, size)
-                region = clean_gray[oy : oy + lmask.shape[0], ox : ox + lmask.shape[1]][lmask > 0]
-                bg = float(np.median(region)) if region.size else 255
                 fill, stroke = ((255, 255, 255), (0, 0, 0)) if bg < 110 else ((0, 0, 0), (255, 255, 255))
-                stroke_w = max(1, size // 12) if bg >= 200 else max(2, size // 7)
+                stroke_w = _stroke_width(size, bg, r.kind)
                 for line, lx, ly in placed:
                     draw.text((ox + lx, oy + ly), line, font=f, fill=fill, anchor="mm",
                               stroke_width=stroke_w, stroke_fill=stroke)
                 continue
 
         # 2순위(그림 위 글자·모양 인식 실패): 사각형 안에 배치
-        cap = int(min(cap, bh))
-        size, lines = _fit(r.translation, font_path, bw, bh, max_size=max(cap, 12))
-        f = _font(font_path, size)
+        x1, y1, x2, y2 = _bubble_area(clean_gray, r)
+        if r.kind == "sfx":  # 효과음은 원문보다 살짝 넓게 써도 자연스러움
+            ex, ey = int(r.w * 0.15), int(r.h * 0.15)
+            x1, y1 = max(0, x1 - ex), max(0, y1 - ey)
+            x2, y2 = min(W, x2 + ex), min(clean_gray.shape[0], y2 + ey)
+        pad = 2
+        bw, bh = max(8, x2 - x1 - 2 * pad), max(8, y2 - y1 - 2 * pad)
+        if r.kind == "sfx":
+            cap = int(min(bh, W / 8))
+        else:
+            cap = int(min(cap, bh))
 
         # 배경이 어두우면 흰 글씨 + 검은 테두리, 밝으면 검은 글씨 + 흰 테두리
         bg = float(np.median(clean_gray[y1:y2, x1:x2])) if (y2 > y1 and x2 > x1) else 255
+        stroke_fn = lambda s, b=bg, k=r.kind: _stroke_width(s, b, k)
+        size, lines = _fit(r.translation, font_path, bw, bh, max_size=max(cap, 12), stroke_fn=stroke_fn)
+        f = _font(font_path, size)
         fill, stroke = ((255, 255, 255), (0, 0, 0)) if bg < 110 else ((0, 0, 0), (255, 255, 255))
-        stroke_w = max(2, size // 7) if r.kind in ("sfx", "sign") or bg < 200 else max(1, size // 12)
+        stroke_w = _stroke_width(size, bg, r.kind)
 
-        line_h = int(size * 1.18)
+        line_h = max(int(size * 1.18), size + 2 * stroke_w)
         total_h = line_h * len(lines)
         cy = y1 + pad + (bh - total_h) / 2
         cx = (x1 + x2) / 2
@@ -1228,6 +1347,7 @@ def translate_image(
     render_cache: Optional[dict] = None,
     local_mask: bool = True,
     stop_event: Optional[threading.Event] = None,
+    rtl: bool = True,
 ) -> tuple[Image.Image, list[Region]]:
     """mode: "auto" = 페이지 전송, 차단되면 텍스트만 / "page" = 페이지만 / "text" = 텍스트만
     detector: "gemini" = Gemini가 위치까지 찾음 / "local" = 로컬 감지 모델로 위치를 찾고 Gemini는 번역만
@@ -1236,6 +1356,8 @@ def translate_image(
     image = image.convert("RGB")
     spans = split_tall_image(image)
     regions: list[Region] = []
+    slice_auto: dict[str, str] = {}
+    prev_ye = 0
     use_mask = detector == "local"
     if detector == "gemini" and local_mask:
         try:
@@ -1251,33 +1373,51 @@ def translate_image(
         if len(spans) > 1:
             log(f"  조각 {i + 1}/{len(spans)} 번역 중…")
         part = image.crop((0, ys, image.width, ye))
-        # 웹툰 조각끼리도 문맥 이어주기
+        # 웹툰 조각끼리도 문맥과 고유명사 이어주기
         ctx = context if i == 0 else build_context(regions)
+        slice_glossary = merge_glossary(glossary, slice_auto)
 
         if detector == "local":
             import models
 
             log("  로컬 모델로 글자 위치 찾는 중…")
             boxes, m = models.detect_text(part)
-            full_mask[ys:ye] = m
-            boxes = _reading_order(boxes, part.height)
+            full_mask[ys:ye] = np.maximum(full_mask[ys:ye], m)
+            boxes = _reading_order(boxes, part.height, rtl=rtl)
             page_fn = lambda: translate_boxes_with_page(
-                part, boxes, api_key, model, glossary, include_sfx, context=ctx, log=log, stop_event=stop_event
+                part,
+                boxes,
+                api_key,
+                model,
+                slice_glossary,
+                include_sfx,
+                context=ctx,
+                log=log,
+                stop_event=stop_event,
+                rtl=rtl,
             )
             text_fn = lambda: translate_crops(
-                part, boxes, api_key, model, glossary, context=ctx, log=log, stop_event=stop_event
+                part, boxes, api_key, model, slice_glossary, context=ctx, log=log, stop_event=stop_event, rtl=rtl
             )
         else:
             if full_mask is not None:
                 import models
 
                 log("  로컬 모델로 글자 픽셀 찾는 중(지우기용)…")
-                full_mask[ys:ye] = models.detect_text(part)[1]
+                full_mask[ys:ye] = np.maximum(full_mask[ys:ye], models.detect_text(part)[1])
             page_fn = lambda: detect_and_translate(
-                part, api_key, model, glossary, include_sfx, context=ctx, log=log, stop_event=stop_event
+                part,
+                api_key,
+                model,
+                slice_glossary,
+                include_sfx,
+                context=ctx,
+                log=log,
+                stop_event=stop_event,
+                rtl=rtl,
             )
             text_fn = lambda: translate_text_only(
-                part, api_key, model, glossary, ctx, log=log, stop_event=stop_event
+                part, api_key, model, slice_glossary, ctx, log=log, stop_event=stop_event, rtl=rtl
             )
 
         if mode == "text":
@@ -1293,13 +1433,19 @@ def translate_image(
                     found, names = text_fn()
                 except ContentBlocked as e2:
                     raise RuntimeError(f"텍스트만 보내도 차단됨: {e2}")
+        for k, v in names:
+            slice_auto.setdefault(k, v)
         if names_out is not None:
             names_out.extend(names)
         flag_suspicious(found, part.width, part.height)  # 조각 기준으로 판단
         for r in found:
             r.y1 += ys
             r.y2 += ys
-            regions.append(r)
+        if i == 0:
+            regions.extend(found)
+        else:
+            _merge_slice_regions(regions, found, prev_ye, ys)
+        prev_ye = ye
     log(f"  텍스트 {len(regions)}개 감지")
     if mask_out is not None and full_mask is not None:
         mask_out.append(full_mask)
@@ -1314,6 +1460,14 @@ def draw_debug(image: Image.Image, regions: list[Region]) -> Image.Image:
         d.rectangle((r.x1, r.y1, r.x2, r.y2), outline=(255, 0, 0), width=3)
         d.text((r.x1 + 3, r.y1 + 2), str(i + 1), fill=(255, 0, 0))
     return dbg
+
+
+def natural_key(p: str | Path):
+    """파일명을 숫자 순서(page1, page2, page10)로 정렬하기 위한 키."""
+    pp = Path(p)
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t.lower()) for t in re.split(r"(\d+)", pp.stem)] + [
+        (-1, 0, pp.suffix.lower())
+    ]
 
 
 def unique_stem(name: str, used: set[str]) -> str:

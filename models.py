@@ -296,7 +296,8 @@ def lama_inpaint(img_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
     out = img_bgr.copy()
     H, W = mask.shape
-    n, _, stats, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), connectivity=8)
+    remaining = (mask > 0).astype(np.uint8)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(remaining, connectivity=8)
     # 가까운 덩어리는 한 번에 처리되도록 박스 단위로 묶기
     rects = _merge_overlaps(
         [[int(x) - 24, int(y) - 24, int(x + w) + 24, int(y + h) + 24] for x, y, w, h, a in stats[1:] if a > 0]
@@ -309,11 +310,18 @@ def lama_inpaint(img_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
         cx2, cy2 = min(W, cx1 + side), min(H, cy1 + side)
         cx1, cy1 = max(0, cx2 - side), max(0, cy2 - side)
         crop = out[cy1:cy2, cx1:cx2]
-        cm = (mask[cy1:cy2, cx1:cx2] > 0).astype(np.uint8)
-        if not cm.any():
-            continue
+        cm = remaining[cy1:cy2, cx1:cx2]
         ch, cw = crop.shape[:2]
-        im = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), (S, S), interpolation=cv2.INTER_AREA)
+        rx1, ry1 = max(0, x1) - cx1, max(0, y1) - cy1
+        rx2, ry2 = min(W, x2) - cx1, min(H, y2) - cy1
+        apply = np.zeros_like(cm)
+        apply[max(0, ry1) : min(ch, ry2), max(0, rx1) : min(cw, rx2)] = cm[
+            max(0, ry1) : min(ch, ry2), max(0, rx1) : min(cw, rx2)
+        ]
+        if not apply.any():
+            continue
+        interp = cv2.INTER_AREA if (cw > S or ch > S) else cv2.INTER_CUBIC
+        im = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), (S, S), interpolation=interp)
         mm = cv2.resize(cm, (S, S), interpolation=cv2.INTER_NEAREST)
         x_img = im.transpose(2, 0, 1)[None].astype(np.float32) / 255.0
         x_msk = mm[None, None].astype(np.float32)
@@ -323,5 +331,6 @@ def lama_inpaint(img_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
             res = res * 255.0
         res = np.clip(res.transpose(1, 2, 0), 0, 255).astype(np.uint8)
         res = cv2.cvtColor(cv2.resize(res, (cw, ch), interpolation=cv2.INTER_CUBIC), cv2.COLOR_RGB2BGR)
-        crop[cm > 0] = res[cm > 0]
+        crop[apply > 0] = res[apply > 0]
+        remaining[cy1:cy2, cx1:cx2][apply > 0] = 0
     return out

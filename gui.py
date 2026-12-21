@@ -5,12 +5,16 @@
 """
 from __future__ import annotations
 
+import base64
+import ctypes
 import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import traceback
+from collections import OrderedDict
 from pathlib import Path
 from typing import Callable
 
@@ -39,6 +43,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -61,6 +66,7 @@ from core import (
     Region,
     build_context,
     merge_glossary,
+    natural_key,
     parse_glossary,
     render,
     save_regions,
@@ -69,6 +75,8 @@ from core import (
     unique_stem,
 )
 import models
+import updater
+from version import APP_TITLE, APP_VERSION, GITHUB_REPO
 
 IMG_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 PROJECT_EXT = ".mtproj"
@@ -82,10 +90,80 @@ def pil_to_qpixmap(img: Image.Image) -> QPixmap:
     return QPixmap.fromImage(qimg.copy())
 
 
-def natural_key(p: str):
-    return [(0, int(t), "") if t.isdigit() else (1, 0, t.lower()) for t in re.split(r"(\d+)", Path(p).stem)] + [
-        (-1, 0, Path(p).suffix)
-    ]
+_DPAPI_PREFIX = "dpapi:"
+
+
+def _dpapi_call(data: bytes, protect: bool) -> bytes:
+    import ctypes.wintypes as wt
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    buf = ctypes.create_string_buffer(data, len(data))
+    in_blob = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out_blob = DATA_BLOB()
+
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    if protect:
+        fn.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            wt.LPCWSTR,
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wt.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        fn.restype = wt.BOOL
+        ok = fn(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob))
+    else:
+        fn.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.POINTER(wt.LPWSTR),
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wt.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        fn.restype = wt.BOOL
+        ok = fn(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob))
+
+    if not ok:
+        raise OSError("Windows DPAPI 호출 실패")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
+
+
+def _protect_secret(text: str) -> str:
+    if not text or sys.platform != "win32":
+        return text
+    try:
+        enc = _dpapi_call(text.encode("utf-8"), protect=True)
+        return _DPAPI_PREFIX + base64.b64encode(enc).decode("ascii")
+    except Exception:
+        return text
+
+
+def _unprotect_secret(blob: str) -> str:
+    if not blob:
+        return ""
+    if not blob.startswith(_DPAPI_PREFIX):
+        return blob
+    if sys.platform != "win32":
+        return ""
+    try:
+        raw = base64.b64decode(blob[len(_DPAPI_PREFIX) :])
+        return _dpapi_call(raw, protect=False).decode("utf-8")
+    except Exception:
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -95,18 +173,67 @@ def natural_key(p: str):
 
 class Page:
     WAIT, RUNNING, DONE, FAILED = "대기", "번역 중…", "완료", "실패"
+    MAX_CACHED_PAGES = 12
+    MAX_UNDO = 50
+    _image_lru: OrderedDict[int, "Page"] = OrderedDict()
+    _lru_lock = threading.Lock()
 
     def __init__(self, path: str):
         self.path = path
         self.name = Path(path).name
         with Image.open(path) as im:
-            self.image = im.convert("RGB")
+            self.size = im.size
+            thumb = im.convert("RGB")
+            thumb.thumbnail((112, 152))
+            self.thumb = thumb
+        self._image: Image.Image | None = None
+        self._pinned = False
         self.regions: list[Region] = []
         self.result: Image.Image | None = None  # None 이면 필요할 때 다시 그림
         self.status = Page.WAIT
         self.error = ""
         self.text_mask = None  # 로컬 감지 모델의 글자 픽셀 마스크
         self.cache: dict = {}  # 지우기 결과 캐시 (번역문만 바뀌면 재사용)
+        self.undo_stack: list[list[dict]] = []
+        self.redo_stack: list[list[dict]] = []
+
+    def release_memory(self) -> None:
+        self._image = None
+        self.result = None
+        self.cache = {}
+
+    @classmethod
+    def clear_image_cache(cls) -> None:
+        with cls._lru_lock:
+            for p in cls._image_lru.values():
+                p._image = None
+            cls._image_lru.clear()
+
+    @property
+    def image(self) -> Image.Image:
+        with Page._lru_lock:
+            img = self._image
+        if img is None:
+            with Image.open(self.path) as im:
+                loaded = im.convert("RGB")
+            with Page._lru_lock:
+                if self._image is None:
+                    self._image = loaded
+                    self.size = loaded.size
+                img = self._image
+        with Page._lru_lock:
+            key = id(self)
+            Page._image_lru[key] = self
+            Page._image_lru.move_to_end(key)
+            if len(Page._image_lru) > Page.MAX_CACHED_PAGES:
+                for k, cand in list(Page._image_lru.items()):
+                    if len(Page._image_lru) <= Page.MAX_CACHED_PAGES:
+                        break
+                    if cand is self or cand.status == Page.RUNNING or cand._pinned:
+                        continue
+                    Page._image_lru.pop(k, None)
+                    cand.release_memory()
+        return img
 
     @property
     def has_output(self) -> bool:
@@ -494,6 +621,7 @@ class TranslateWorker(QThread):
                 mask_out=masks,
                 render_cache=cache,
                 stop_event=self._stop_event,
+                rtl=self.opts.get("rtl", True),
             )
             with self._lock:
                 self.fresh[idx] = regions
@@ -568,6 +696,44 @@ class DownloadWorker(QThread):
             self.failed.emit(str(e))
 
 
+class UpdateCheckWorker(QThread):
+    found = Signal(object)
+    failed = Signal(str)
+
+    def run(self):
+        try:
+            self.found.emit(updater.check_for_update())
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class UpdateDownloadWorker(QThread):
+    progress = Signal(int, int)
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, info: updater.UpdateInfo):
+        super().__init__()
+        self.info = info
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def run(self):
+        try:
+            path = updater.download_update(
+                self.info,
+                progress=lambda got, total: self.progress.emit(got, total),
+                stop_event=self._stop_event,
+            )
+            self.done.emit(path)
+        except InterruptedError:
+            return
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
 # ---------------------------------------------------------------------------
 # 메인 창
 # ---------------------------------------------------------------------------
@@ -584,6 +750,8 @@ class MainWindow(QMainWindow):
         self.worker: TranslateWorker | None = None
         self.box_worker: FuncWorker | None = None
         self.dl_worker: DownloadWorker | None = None
+        self.upd_check_worker: UpdateCheckWorker | None = None
+        self.upd_dl_worker: UpdateDownloadWorker | None = None
         self.project_path: str | None = None
         self.dirty = False
         self._filling_table = False
@@ -597,6 +765,11 @@ class MainWindow(QMainWindow):
 
         self.rerender_timer = QTimer(self, singleShot=True, interval=250)
         self.rerender_timer.timeout.connect(self.rerender_current)
+
+        self._upd_timer = QTimer(self, singleShot=True, interval=2500)
+        self._upd_timer.timeout.connect(lambda: self.check_updates(manual=False))
+        if self.act_auto_update.isChecked():
+            self._upd_timer.start()
 
     # ===== UI 구성 ==========================================================
     def _act(self, text, slot, shortcut=None, checkable=False):
@@ -623,6 +796,14 @@ class MainWindow(QMainWindow):
         self.act_export = self._act("결과 이미지 내보내기…", self.export_results, "Ctrl+E")
         m.addAction(self.act_export)
 
+        edit_menu = self.menuBar().addMenu("편집")
+        self.act_undo = self._act("실행 취소", self.undo)
+        self.act_undo.setToolTip("실행 취소 (Ctrl+Z)")
+        self.act_redo = self._act("다시 실행", self.redo)
+        self.act_redo.setToolTip("다시 실행 (Ctrl+Y)")
+        edit_menu.addAction(self.act_undo)
+        edit_menu.addAction(self.act_redo)
+
         tools = self.menuBar().addMenu("도구")
         for key in models.MODELS:
             tools.addAction(self._act(
@@ -630,6 +811,15 @@ class MainWindow(QMainWindow):
                 lambda _=False, k=key: self.download_models([k], force=True),
             ))
         tools.addAction(self._act("모델 폴더 열기", lambda: __import__("webbrowser").open(models.model_dir().as_uri())))
+
+        help_menu = self.menuBar().addMenu("도움말")
+        self.act_update = self._act("업데이트 확인…", lambda: self.check_updates(manual=True))
+        self.act_auto_update = self._act("시작 시 자동으로 업데이트 확인", lambda *_: self._save_settings(), checkable=True)
+        self.act_auto_update.setChecked(True)
+        help_menu.addAction(self.act_update)
+        help_menu.addAction(self.act_auto_update)
+        help_menu.addSeparator()
+        help_menu.addAction(self._act(f"정보 (v{APP_VERSION})", self.show_about))
 
         tb = QToolBar("도구")
         tb.setMovable(False)
@@ -660,11 +850,34 @@ class MainWindow(QMainWindow):
     def _build_body(self):
         split = QSplitter(Qt.Orientation.Horizontal)
 
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
         self.page_list = QListWidget()
         self.page_list.setIconSize(QSize(56, 76))
         self.page_list.setMinimumWidth(200)
         self.page_list.currentRowChanged.connect(self.select_page)
-        split.addWidget(self.page_list)
+        self.page_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.page_list.customContextMenuRequested.connect(self._on_page_list_menu)
+        ll.addWidget(self.page_list)
+        page_btns = QHBoxLayout()
+        self.btn_page_up = QPushButton("↑")
+        self.btn_page_up.setToolTip("선택한 페이지를 위로 이동")
+        self.btn_page_up.setFixedWidth(36)
+        self.btn_page_up.clicked.connect(lambda: self.move_page(self.current, -1))
+        self.btn_page_down = QPushButton("↓")
+        self.btn_page_down.setToolTip("선택한 페이지를 아래로 이동")
+        self.btn_page_down.setFixedWidth(36)
+        self.btn_page_down.clicked.connect(lambda: self.move_page(self.current, 1))
+        self.btn_page_del = QPushButton("제거")
+        self.btn_page_del.setToolTip("선택한 페이지를 목록에서 제거")
+        self.btn_page_del.clicked.connect(lambda: self.remove_page(self.current))
+        page_btns.addWidget(self.btn_page_up)
+        page_btns.addWidget(self.btn_page_down)
+        page_btns.addStretch()
+        page_btns.addWidget(self.btn_page_del)
+        ll.addLayout(page_btns)
+        split.addWidget(left)
 
         center = QWidget()
         cl = QVBoxLayout(center)
@@ -714,6 +927,7 @@ class MainWindow(QMainWindow):
         key_row.addWidget(btn_eye)
         form.addRow("API 키", key_row)
         self.chk_remember = QCheckBox("이 PC에 API 키 기억하기")
+        self.chk_remember.setToolTip("Windows에서는 DPAPI로 현재 사용자 계정에 암호화해 저장합니다. 공용 PC에서는 GEMINI_API_KEY 환경변수를 권장합니다.")
         form.addRow("", self.chk_remember)
         self.cb_model = QComboBox()
         self.cb_model.setEditable(True)
@@ -727,6 +941,10 @@ class MainWindow(QMainWindow):
             "텍스트만: 그림은 보내지 않고 글자 부분만 잘라서 전송 (효과음은 번역 안 됨)"
         )
         form.addRow("전송 방식", self.cb_mode)
+        self.cb_dir = QComboBox()
+        self.cb_dir.addItem("오른쪽 → 왼쪽 (일본 만화)", "rtl")
+        self.cb_dir.addItem("왼쪽 → 오른쪽 (웹툰·영미·중국)", "ltr")
+        form.addRow("읽기 방향", self.cb_dir)
         self.cb_detector = QComboBox()
         self.cb_detector.addItem("Gemini가 찾기 (설치 불필요)", "gemini")
         self.cb_detector.addItem(f"로컬 감지 모델 (더 정확 · {models.MODELS['detector']['size_mb']}MB)", "local")
@@ -752,6 +970,7 @@ class MainWindow(QMainWindow):
         font_row = QHBoxLayout()
         self.ed_font = QLineEdit()
         self.ed_font.setPlaceholderText("자동 (fonts 폴더 → 맑은 고딕)")
+        self.ed_font.editingFinished.connect(self._on_font_edited)
         btn_font = QPushButton("찾기")
         btn_font.setFixedWidth(48)
         btn_font.clicked.connect(self.pick_font)
@@ -831,6 +1050,19 @@ class MainWindow(QMainWindow):
             sc = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), w, context=Qt.ShortcutContext.WidgetShortcut)
             sc.activated.connect(self.delete_region)
             self._shortcuts.append(sc)
+        redo_std = QKeySequence(QKeySequence.StandardKey.Redo)
+        redo_alt = QKeySequence("Ctrl+Shift+Z")
+        for w in (self.view, self.table, self.page_list):
+            sc_u = QShortcut(QKeySequence(QKeySequence.StandardKey.Undo), w, context=Qt.ShortcutContext.WidgetShortcut)
+            sc_u.activated.connect(self.undo)
+            self._shortcuts.append(sc_u)
+            sc_r = QShortcut(redo_std, w, context=Qt.ShortcutContext.WidgetShortcut)
+            sc_r.activated.connect(self.redo)
+            self._shortcuts.append(sc_r)
+            if redo_alt != redo_std:
+                sc_r2 = QShortcut(redo_alt, w, context=Qt.ShortcutContext.WidgetShortcut)
+                sc_r2.activated.connect(self.redo)
+                self._shortcuts.append(sc_r2)
         self._update_hint()
 
     def _build_statusbar(self):
@@ -851,6 +1083,7 @@ class MainWindow(QMainWindow):
         s = self.settings
         self.cb_model.setCurrentText(s.value("model", DEFAULT_MODEL))
         self.cb_mode.setCurrentIndex(max(0, self.cb_mode.findData(s.value("mode", "auto"))))
+        self.cb_dir.setCurrentIndex(max(0, self.cb_dir.findData(s.value("direction", "rtl"))))
         self.ed_glossary.setPlainText(s.value("glossary", ""))
         self.ed_font.setText(s.value("font", ""))
         self.chk_sfx.setChecked(s.value("sfx", False, type=bool))
@@ -867,13 +1100,15 @@ class MainWindow(QMainWindow):
         remember = s.value("remember_key", False, type=bool)
         self.chk_remember.setChecked(remember)
         if remember:
-            self.ed_key.setText(s.value("api_key", ""))
+            self.ed_key.setText(_unprotect_secret(s.value("api_key", "")))
+        self.act_auto_update.setChecked(s.value("auto_check_updates", True, type=bool))
         self.dirty = False
 
     def _save_settings(self):
         s = self.settings
         s.setValue("model", self.cb_model.currentText())
         s.setValue("mode", self.cb_mode.currentData())
+        s.setValue("direction", self.cb_dir.currentData())
         s.setValue("glossary", self.ed_glossary.toPlainText())
         s.setValue("font", self.ed_font.text())
         s.setValue("sfx", self.chk_sfx.isChecked())
@@ -883,8 +1118,9 @@ class MainWindow(QMainWindow):
         s.setValue("use_lama", self.chk_lama.isChecked())
         s.setValue("workers", self.sp_workers.value())
         s.setValue("remember_key", self.chk_remember.isChecked())
+        s.setValue("auto_check_updates", self.act_auto_update.isChecked())
         if self.chk_remember.isChecked():
-            s.setValue("api_key", self.ed_key.text())
+            s.setValue("api_key", _protect_secret(self.ed_key.text()))
         else:
             s.remove("api_key")
 
@@ -896,7 +1132,7 @@ class MainWindow(QMainWindow):
 
     def _update_title(self):
         name = Path(self.project_path).stem if self.project_path else "새 프로젝트"
-        self.setWindowTitle(f"{name}{' *' if self.dirty else ''} - 만화 자동 번역기")
+        self.setWindowTitle(f"{name}{' *' if self.dirty else ''} - {APP_TITLE} v{APP_VERSION}")
 
     def _confirm_discard(self) -> bool:
         if not self.dirty or not self.pages:
@@ -941,6 +1177,14 @@ class MainWindow(QMainWindow):
             "version": 1,
             "glossary": self.ed_glossary.toPlainText(),
             "auto_glossary": self.ed_auto.toPlainText(),
+            "settings": {
+                "direction": self.cb_dir.currentData() or "rtl",
+                "font": self.ed_font.text(),
+                "sfx": self.chk_sfx.isChecked(),
+                "mode": self.cb_mode.currentData() or "auto",
+                "detector": self.cb_detector.currentData() or "gemini",
+                "use_lama": self.chk_lama.isChecked(),
+            },
             "pages": [
                 {
                     "path": rel(p.path),
@@ -953,7 +1197,23 @@ class MainWindow(QMainWindow):
                 for p in self.pages
             ],
         }
-        Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        payload = json.dumps(data, ensure_ascii=False, indent=1)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=str(base), suffix=".tmp", delete=False, mode="w", encoding="utf-8"
+            ) as tf:
+                tmp_path = tf.name
+                tf.write(payload)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+        except Exception as e:
+            if tmp_path:
+                Path(tmp_path).unlink(missing_ok=True)
+            QMessageBox.warning(self, "저장 실패", str(e))
+            return False
         self.project_path = path
         self.dirty = False
         self._update_title()
@@ -983,7 +1243,11 @@ class MainWindow(QMainWindow):
             if not src:
                 missing.append(pd.get("path"))
                 continue
-            page = Page(src)
+            try:
+                page = Page(src)
+            except Exception as e:
+                missing.append(f"{pd.get('path')} ({e})")
+                continue
             page.regions = [Region.from_dict(d) for d in pd.get("regions", [])]
             page.status = pd.get("status", Page.WAIT)
             page.error = pd.get("error", "")
@@ -994,6 +1258,31 @@ class MainWindow(QMainWindow):
             self._append_page(page)
         self.ed_glossary.setPlainText(data.get("glossary", ""))
         self.ed_auto.setPlainText(data.get("auto_glossary", ""))
+        ps = data.get("settings")
+        if isinstance(ps, dict):
+            if "direction" in ps:
+                idx = self.cb_dir.findData(ps["direction"])
+                if idx >= 0:
+                    self.cb_dir.setCurrentIndex(idx)
+            if "font" in ps:
+                self.ed_font.setText(str(ps["font"]))
+            if "sfx" in ps:
+                self.chk_sfx.setChecked(bool(ps["sfx"]))
+            if "mode" in ps:
+                idx = self.cb_mode.findData(ps["mode"])
+                if idx >= 0:
+                    self.cb_mode.setCurrentIndex(idx)
+            if "detector" in ps:
+                det = ps["detector"]
+                if det == "local" and not models.is_available("detector"):
+                    det = "gemini"
+                idx = self.cb_detector.findData(det)
+                if idx >= 0:
+                    self.cb_detector.setCurrentIndex(idx)
+            if "use_lama" in ps:
+                self.chk_lama.blockSignals(True)
+                self.chk_lama.setChecked(bool(ps["use_lama"]) and models.is_available("lama"))
+                self.chk_lama.blockSignals(False)
         self.project_path = path
         self.settings.setValue("last_dir", str(base))
         self.dirty = False
@@ -1008,11 +1297,12 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard():
             e.ignore()
             return
-        for w in (self.worker, self.dl_worker):
+        self._upd_timer.stop()
+        for w in (self.worker, self.dl_worker, self.upd_dl_worker):
             if w and w.isRunning():
                 w.stop()
         still_running = False
-        for w in (self.worker, self.box_worker, self.dl_worker):
+        for w in (self.worker, self.box_worker, self.dl_worker, self.upd_check_worker, self.upd_dl_worker):
             if w and w.isRunning() and not w.wait(5000):
                 still_running = True
         if still_running:
@@ -1024,18 +1314,19 @@ class MainWindow(QMainWindow):
 
     # ===== 페이지 관리 =======================================================
     def _busy(self) -> bool:
-        return any(w is not None and w.isRunning() for w in (self.worker, self.box_worker, self.dl_worker))
+        return any(w is not None and w.isRunning() for w in (self.worker, self.box_worker, self.dl_worker, self.upd_dl_worker))
 
     def _append_page(self, page: Page):
         self.pages.append(page)
         item = QListWidgetItem()
-        thumb = page.image.copy()
-        thumb.thumbnail((112, 152))
-        item.setIcon(QIcon(pil_to_qpixmap(thumb)))
+        item.setIcon(QIcon(pil_to_qpixmap(page.thumb)))
         self.page_list.addItem(item)
         self._update_list_item(len(self.pages) - 1)
 
     def add_paths(self, paths: list[str]):
+        if self._busy():
+            self.statusBar().showMessage("작업 중에는 페이지를 추가할 수 없습니다.", 4000)
+            return
         files: list[str] = []
         for p in paths:
             pp = Path(p)
@@ -1081,12 +1372,77 @@ class MainWindow(QMainWindow):
             self.add_paths([d])
 
     def _reset_pages(self):
+        Page.clear_image_cache()
         self.pages.clear()
         self.page_list.clear()
         self.current = -1
         self.view.set_image(None)
         self.fill_table()
         self._update_buttons()
+
+    def _on_page_list_menu(self, pos):
+        item = self.page_list.itemAt(pos)
+        if item is None:
+            return
+        row = self.page_list.row(item)
+        menu = QMenu(self)
+        busy = self._busy()
+        act_up = menu.addAction("위로 이동")
+        act_up.setEnabled(not busy and row > 0)
+        act_down = menu.addAction("아래로 이동")
+        act_down.setEnabled(not busy and row < len(self.pages) - 1)
+        menu.addSeparator()
+        act_tr = menu.addAction("이 페이지 번역")
+        act_tr.setEnabled(not busy)
+        act_rm = menu.addAction("이 페이지 제거")
+        act_rm.setEnabled(not busy)
+        chosen = menu.exec(self.page_list.mapToGlobal(pos))
+        if chosen is act_up:
+            self.move_page(row, -1)
+        elif chosen is act_down:
+            self.move_page(row, 1)
+        elif chosen is act_tr:
+            self.page_list.setCurrentRow(row)
+            self.start_translate(all_pages=False)
+        elif chosen is act_rm:
+            self.remove_page(row)
+
+    def move_page(self, row: int, delta: int):
+        if self._busy() or not (0 <= row < len(self.pages)):
+            return
+        new_row = row + delta
+        if not (0 <= new_row < len(self.pages)):
+            return
+        self.pages[row], self.pages[new_row] = self.pages[new_row], self.pages[row]
+        self.page_list.blockSignals(True)
+        item = self.page_list.takeItem(row)
+        self.page_list.insertItem(new_row, item)
+        self.page_list.setCurrentRow(new_row)
+        self.page_list.blockSignals(False)
+        for i in range(min(row, new_row), max(row, new_row) + 1):
+            self._update_list_item(i)
+        self.current = new_row
+        self.mark_dirty()
+        self._update_buttons()
+
+    def remove_page(self, row: int):
+        if self._busy() or not (0 <= row < len(self.pages)):
+            return
+        page = self.pages.pop(row)
+        page._pinned = False
+        page.release_memory()
+        with Page._lru_lock:
+            Page._image_lru.pop(id(page), None)
+        self.page_list.blockSignals(True)
+        self.page_list.takeItem(row)
+        new_row = min(row, len(self.pages) - 1) if self.pages else -1
+        if new_row >= 0:
+            self.page_list.setCurrentRow(new_row)
+        self.page_list.blockSignals(False)
+        for i in range(len(self.pages)):
+            self._update_list_item(i)
+        self.select_page(new_row)
+        self.mark_dirty()
 
     def clear_pages(self):
         if self._busy():
@@ -1117,7 +1473,13 @@ class MainWindow(QMainWindow):
         item.setForeground(color if color else self.palette().text().color())
 
     def select_page(self, row: int):
+        prev = self.page()
+        if prev is not None:
+            prev._pinned = False
         self.current = row
+        cur = self.page()
+        if cur is not None:
+            cur._pinned = True
         self.refresh_view()
         self.fill_table()
         self._update_buttons()
@@ -1233,23 +1595,67 @@ class MainWindow(QMainWindow):
             self._update_list_item(self.current)
             self.rerender_timer.start()
 
+    def _push_undo(self, page: Page):
+        page.undo_stack.append([r.to_dict() for r in page.regions])
+        if len(page.undo_stack) > Page.MAX_UNDO:
+            del page.undo_stack[0]
+        page.redo_stack.clear()
+
+    def undo(self):
+        page = self.page()
+        if self._busy() or not page or not page.undo_stack:
+            return
+        if self.table.state() == QAbstractItemView.State.EditingState or isinstance(
+            QApplication.focusWidget(), (QLineEdit, QPlainTextEdit)
+        ):
+            return
+        page.redo_stack.append([r.to_dict() for r in page.regions])
+        page.regions = [Region.from_dict(d) for d in page.undo_stack.pop()]
+        page.result = None
+        self.mark_dirty()
+        self.fill_table()
+        self.refresh_view(keep_view=True)
+        self._update_list_item(self.current)
+        self._update_buttons()
+
+    def redo(self):
+        page = self.page()
+        if self._busy() or not page or not page.redo_stack:
+            return
+        if self.table.state() == QAbstractItemView.State.EditingState or isinstance(
+            QApplication.focusWidget(), (QLineEdit, QPlainTextEdit)
+        ):
+            return
+        page.undo_stack.append([r.to_dict() for r in page.regions])
+        page.regions = [Region.from_dict(d) for d in page.redo_stack.pop()]
+        page.result = None
+        self.mark_dirty()
+        self.fill_table()
+        self.refresh_view(keep_view=True)
+        self._update_list_item(self.current)
+        self._update_buttons()
+
     def on_item_changed(self, item: QTableWidgetItem):
         page = self.page()
         if self._filling_table or not page or item.row() >= len(page.regions):
             return
         r = page.regions[item.row()]
         if item.column() == 3 and r.translation != item.text():
+            self._push_undo(page)
             r.translation = item.text()
             self._filling_table = True
             item.setBackground(QColor(0, 0, 0, 0) if item.text().strip() else QColor(255, 230, 180))
             self._filling_table = False
             self.table.resizeRowToContents(item.row())
             self._region_changed(page)
+            self._update_buttons()
         elif item.column() == 1:
             kind = KIND_BY_LABEL.get(item.text(), r.kind)
             if kind != r.kind:
+                self._push_undo(page)
                 r.kind = kind
                 self._region_changed(page)
+                self._update_buttons()
 
     def on_row_selected(self):
         page = self.page()
@@ -1272,14 +1678,19 @@ class MainWindow(QMainWindow):
             or isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit))
         ):
             return
+        self._push_undo(page)
         del page.regions[row]
         self.fill_table(select=min(row, len(page.regions) - 1))
         self._region_changed(page)
         self.refresh_view(keep_view=True)
+        self._update_buttons()
 
     def rerender_current(self):
         page = self.page()
         if not page or not page.has_output:
+            return
+        if self.act_edit.isChecked():
+            self.refresh_view(keep_view=True)
             return
         page.result = None
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -1287,13 +1698,12 @@ class MainWindow(QMainWindow):
             self._ensure_result(page)
         finally:
             QApplication.restoreOverrideCursor()
-        if not self.act_edit.isChecked():
-            self.btn_res.setChecked(True)
+        self.btn_res.setChecked(True)
         self.refresh_view(keep_view=True)
 
     # ===== 박스 편집 =========================================================
     def _clamp_rect(self, page: Page, rect: QRectF) -> tuple[int, int, int, int]:
-        W, H = page.image.size
+        W, H = page.size
         min_w, min_h = min(4, W), min(4, H)
         x1 = max(0, min(W - min_w, int(rect.left())))
         y1 = max(0, min(H - min_h, int(rect.top())))
@@ -1308,6 +1718,7 @@ class MainWindow(QMainWindow):
         r = page.regions[idx]
         new = self._clamp_rect(page, rect)
         if new != (r.x1, r.y1, r.x2, r.y2):
+            self._push_undo(page)
             r.x1, r.y1, r.x2, r.y2 = new
             if r.warn == "box_too_big":
                 r.warn = ""  # 사용자가 직접 맞췄으면 정상 처리
@@ -1315,6 +1726,7 @@ class MainWindow(QMainWindow):
             self.mark_dirty()
             self._mark_warn_row(idx, r)
             self._update_list_item(self.current)
+            self._update_buttons()
 
     def on_box_selected(self, idx: int):
         if self._selected_row() != idx:
@@ -1329,6 +1741,7 @@ class MainWindow(QMainWindow):
         page = self.page()
         if not page:
             return
+        self._push_undo(page)
         x1, y1, x2, y2 = self._clamp_rect(page, rect)
         page.regions.append(Region(x1, y1, x2, y2, "", "", "bubble"))
         idx = len(page.regions) - 1
@@ -1358,10 +1771,11 @@ class MainWindow(QMainWindow):
         ctx = build_context(others)
         glossary = merge_glossary(self.ed_glossary.toPlainText(), parse_glossary(self.ed_auto.toPlainText()))
         model = self.cb_model.currentText().strip() or DEFAULT_MODEL
+        rtl = self.cb_dir.currentData() != "ltr"
         image = page.image
 
         def job():
-            return translate_crops(image, boxes, key, model, glossary, context=ctx)
+            return translate_crops(image, boxes, key, model, glossary, context=ctx, rtl=rtl)
 
         self.box_worker = FuncWorker(job)
         self.box_worker.done.connect(lambda res, p=page, t=targets, b=boxes: self._on_boxes_translated(p, t, b, res))
@@ -1374,12 +1788,19 @@ class MainWindow(QMainWindow):
     def _on_boxes_translated(self, page: Page, targets, boxes, res):
         regions, names = res
         by_box = {(r.x1, r.y1, r.x2, r.y2): r for r in regions}
+        updates = [
+            (i, by_box[b])
+            for i, b in zip(targets, boxes)
+            if b in by_box and i < len(page.regions) and not page.regions[i].translation.strip()
+        ]
         n = 0
-        for i, b in zip(targets, boxes):
-            got = by_box.get(b)
-            if got and i < len(page.regions) and not page.regions[i].translation.strip():
+        if updates:
+            self._push_undo(page)
+            for i, got in updates:
                 page.regions[i].original = got.original
                 page.regions[i].translation = got.translation
+                if got.kind in KINDS:
+                    page.regions[i].kind = got.kind
                 n += 1
         self._merge_names(names)
         page.result = None
@@ -1388,6 +1809,7 @@ class MainWindow(QMainWindow):
             self.fill_table(select=self._selected_row())
             self.refresh_view(keep_view=True)
             self._update_list_item(self.current)
+        self._update_buttons()
         self.statusBar().showMessage(f"박스 {n}/{len(targets)}개 번역 완료", 5000)
 
     # ===== 번역 실행 =========================================================
@@ -1438,6 +1860,7 @@ class MainWindow(QMainWindow):
             "sfx": self.chk_sfx.isChecked(),
             "font": self.ed_font.text().strip(),
             "mode": self.cb_mode.currentData() or "auto",
+            "rtl": self.cb_dir.currentData() != "ltr",
             "detector": self.cb_detector.currentData() or "gemini",
             "use_lama": self.chk_lama.isChecked(),
             "workers": self.sp_workers.value(),
@@ -1472,6 +1895,8 @@ class MainWindow(QMainWindow):
 
     def on_page_done(self, idx: int, result, regions, extra):
         page = self.pages[idx]
+        if page.regions:
+            self._push_undo(page)
         page.result, page.regions, page.status, page.error = result, regions, Page.DONE, ""
         page.text_mask = extra.get("mask")
         page.cache = extra.get("cache") or {}
@@ -1593,34 +2018,175 @@ class MainWindow(QMainWindow):
                     continue
                 stem = unique_stem(p.name, used_stems)
                 img.save(out / f"{stem}.png")
-                save_regions(out / f"{stem}.json", p.name, p.image.size, p.regions)
+                save_regions(out / f"{stem}.json", p.name, p.size, p.regions)
+                if len(done) > Page.MAX_CACHED_PAGES and p is not self.page():
+                    p.release_memory()
         finally:
             QApplication.restoreOverrideCursor()
         self.statusBar().showMessage(f"{len(done)}장 내보냄 → {out}")
+
+    def _on_font_edited(self):
+        for p in self.pages:
+            p.result = None
+        self.refresh_view(keep_view=True)
 
     def pick_font(self):
         f, _ = QFileDialog.getOpenFileName(self, "한글 폰트 선택", "", "폰트 (*.ttf *.otf *.ttc)")
         if f:
             self.ed_font.setText(f)
-            for p in self.pages:
-                p.result = None
-            self.refresh_view(keep_view=True)
+            self._on_font_edited()
+
+    # ===== 업데이트 / 정보 ====================================================
+    def check_updates(self, manual: bool = True):
+        if self.upd_check_worker and self.upd_check_worker.isRunning():
+            return
+        if self.upd_dl_worker and self.upd_dl_worker.isRunning():
+            if manual:
+                self.statusBar().showMessage("업데이트를 다운로드 중입니다…", 4000)
+            return
+        if manual:
+            self.statusBar().showMessage("업데이트 확인 중…")
+        self.act_update.setEnabled(False)
+        self.upd_check_worker = UpdateCheckWorker()
+        self.upd_check_worker.found.connect(lambda info, m=manual: self._on_update_checked(info, m))
+        self.upd_check_worker.failed.connect(lambda msg, m=manual: self._on_update_failed(msg, m))
+        self.upd_check_worker.finished.connect(lambda: self.act_update.setEnabled(True))
+        self.upd_check_worker.start()
+
+    def _on_update_failed(self, msg: str, manual: bool):
+        if manual:
+            QMessageBox.warning(self, "업데이트 확인 실패", msg)
+            self.statusBar().showMessage("업데이트 확인 실패", 4000)
+
+    def _on_update_checked(self, info: updater.UpdateInfo, manual: bool):
+        if not info.available:
+            if manual:
+                QMessageBox.information(
+                    self,
+                    "업데이트 확인",
+                    f"현재 최신 버전을 사용 중입니다. (v{info.current_version})",
+                )
+                self.statusBar().showMessage(f"최신 버전입니다 (v{info.current_version})", 4000)
+            return
+        notes = (info.notes or "").strip()
+        if len(notes) > 600:
+            notes = notes[:600].rstrip() + "\n…"
+        text = f"새 버전이 있습니다: v{info.current_version} → v{info.latest_version}"
+        if notes:
+            text += f"\n\n변경 내용:\n{notes}"
+        box = QMessageBox(self)
+        box.setWindowTitle("업데이트 알림")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(text)
+        btn_now = box.addButton("지금 업데이트", QMessageBox.ButtonRole.AcceptRole) if info.installer_url else None
+        btn_open = box.addButton("릴리스 페이지 열기", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("나중에", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if btn_now is not None and clicked is btn_now:
+            self._start_update_download(info)
+        elif clicked is btn_open and info.release_url:
+            __import__("webbrowser").open(info.release_url)
+
+    def _start_update_download(self, info: updater.UpdateInfo):
+        if self._busy():
+            QMessageBox.information(self, "업데이트", "현재 작업이 끝난 뒤 업데이트를 진행해 주세요.")
+            return
+        self.upd_dl_worker = UpdateDownloadWorker(info)
+        self.progress.setRange(0, max(1, info.installer_size // (1 << 20)) if info.installer_size else 0)
+        self.progress.setValue(0)
+        self.progress.setFormat("")
+        self.progress.show()
+
+        def on_prog(got: int, total: int):
+            if total > 0:
+                self.progress.setRange(0, max(1, total // (1 << 20)))
+                self.progress.setValue(got // (1 << 20))
+                self.progress.setFormat("업데이트 %v / %m MB")
+            else:
+                self.progress.setRange(0, 0)
+
+        self.upd_dl_worker.progress.connect(on_prog)
+        self.upd_dl_worker.done.connect(self._on_update_downloaded)
+        self.upd_dl_worker.failed.connect(lambda m: QMessageBox.warning(self, "업데이트 실패", m))
+        self.upd_dl_worker.finished.connect(lambda: (self.progress.hide(), self._update_buttons()))
+        self.statusBar().showMessage(f"업데이트 다운로드 중 (v{info.latest_version})…")
+        self.upd_dl_worker.start()
+        self._update_buttons()
+
+    def _on_update_downloaded(self, path: Path):
+        if not self._confirm_discard():
+            self.statusBar().showMessage(f"업데이트 파일 저장됨: {path}", 6000)
+            return
+        try:
+            updater.launch_installer(path, silent=True)
+        except Exception as e:
+            QMessageBox.warning(self, "설치 실행 실패", f"설치 프로그램을 실행하지 못했습니다:\n{e}\n\n경로: {path}")
+            return
+        self.dirty = False
+        QApplication.quit()
+
+    def show_about(self):
+        QMessageBox.information(
+            self,
+            f"{APP_TITLE} 정보",
+            f"{APP_TITLE} v{APP_VERSION}\n\n저장소: https://github.com/{GITHUB_REPO}",
+        )
 
     def _update_buttons(self):
         busy = self._busy()
         has = bool(self.pages)
+        cur_page = self.page()
+        self.act_add.setEnabled(not busy)
+        self.act_folder.setEnabled(not busy)
         self.act_all.setEnabled(has and not busy)
         self.act_one.setEnabled(self.current >= 0 and not busy)
         self.act_stop.setEnabled(bool(self.worker and self.worker.isRunning()))
         self.act_clear.setEnabled(has and not busy)
-        self.act_edit.setEnabled(self.current >= 0)
+        self.act_edit.setEnabled(self.current >= 0 and not busy)
         self.act_boxes.setEnabled(self.current >= 0 and not busy)
-        self.act_export.setEnabled(any(p.has_output for p in self.pages))
+        self.act_export.setEnabled(not busy and any(p.has_output for p in self.pages))
+        self.act_undo.setEnabled(not busy and bool(cur_page and cur_page.undo_stack))
+        self.act_redo.setEnabled(not busy and bool(cur_page and cur_page.redo_stack))
+        self.btn_del.setEnabled(not busy and self.current >= 0)
+        self.btn_rerender.setEnabled(not busy and bool(cur_page and cur_page.has_output))
+        self.btn_page_up.setEnabled(not busy and self.current > 0)
+        self.btn_page_down.setEnabled(not busy and 0 <= self.current < len(self.pages) - 1)
+        self.btn_page_del.setEnabled(not busy and self.current >= 0)
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+            if busy
+            else QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed
+        )
+
+
+def _install_crash_hook():
+    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+    log_path = base / "crash.log"
+
+    def handle(exc_type, exc_value, exc_tb):
+        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(text + "\n" + ("=" * 60) + "\n")
+        except Exception:
+            pass
+        app = QApplication.instance()
+        if app is not None:
+            QMessageBox.critical(
+                None,
+                "오류 발생",
+                f"예기치 않은 오류가 발생했습니다.\n\n{exc_value}\n\n로그 저장 위치: {log_path}",
+            )
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = handle
 
 
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    _install_crash_hook()
     w = MainWindow()
     w.show()
     if len(sys.argv) > 1 and sys.argv[1].endswith(PROJECT_EXT):

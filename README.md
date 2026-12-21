@@ -59,9 +59,17 @@ python gui.py        # Windows는 run_windows.bat 더블클릭
 
 **단축키**: `Space` 원본/결과 · `Ctrl+휠` 확대 · `B` 박스 편집 · `Delete` 삭제
 
-### exe로 만들기 (파이썬 없는 PC에서 실행)
-`build_exe.bat` 실행 → `dist\MangaTranslator\MangaTranslator.exe`
-(폰트를 바꾸려면 exe 옆 `fonts` 폴더에 넣으면 됩니다. 배포할 땐 `dist\MangaTranslator` 폴더 통째로)
+### 설치 / exe 빌드 (파이썬 없는 PC에서 실행)
+- **설치 파일 (추천)**: [GitHub Releases](https://github.com/myth0629/ImageTranslator/releases)에서 `ImageTranslator-Setup-v*.exe` 다운로드 후 설치 (`.mtproj` 파일 연결 포함, 관리자 권한 불필요)
+- **무설치(포터블)**: `ImageTranslator-v*-win64-portable.zip` 압축 해제 후 `ImageTranslator.exe` 실행
+- **프로그램 내 업데이트**: **도움말 → 업데이트 확인…** (시작 시 자동 확인 지원, SHA-256 무결성 검증 후 설치)
+- **직접 빌드**: `build_exe.bat` 실행 → `dist\ImageTranslator\ImageTranslator.exe` (Inno Setup 6가 설치되어 있으면 `dist\release\ImageTranslator-Setup-v*.exe`까지 생성)
+- **자동 빌드·릴리스 (CI/CD)**: `main` 푸시/PR마다 테스트 실행, `v*` 태그 푸시 시 EXE·포터블 ZIP·설치 파일·`SHA256SUMS.txt`를 빌드해 GitHub Release에 자동 배포
+  ```bash
+  git tag v0.1.0
+  git push origin v0.1.0
+  ```
+(폰트를 바꾸려면 설치 폴더의 `fonts` 폴더에 넣으면 됩니다.)
 
 ### 명령줄 (일괄 처리)
 ```bash
@@ -138,9 +146,13 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 |---|---|
 | `core.py` | Gemini 감지·번역 / 원문 지우기 / 한글 식자 / 웹툰 분할 |
 | `models.py` | 로컬 감지 모델·LaMa (ONNX), 자동 다운로드 |
+| `version.py` | 앱 버전 및 GitHub 저장소 정보 |
+| `updater.py` | GitHub Releases 기반 인앱 자동 업데이트 (SHA-256 검증) |
 | `gui.py` | 데스크톱 GUI (PySide6) |
 | `app.py` | Gradio 웹 UI (선택) |
 | `cli.py` | 명령줄 (일괄 처리, JSON으로 다시 그리기) |
+| `installer/ImageTranslator.iss` | Windows 설치 파일 스크립트 (Inno Setup 6) |
+| `.github/workflows/` | GitHub Actions CI 테스트 및 태그 릴리스 자동화 |
 
 **처리 방식**
 1. 페이지 전체를 Gemini에 한 번에 보내 `box_2d`(0–1000 정규화 좌표) + 원문 + 번역을 JSON 스키마로 받음 → 앞뒤 문맥을 보고 번역

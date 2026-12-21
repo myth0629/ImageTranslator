@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+from PIL import Image
+from PySide6.QtCore import QPointF, QRectF, QSettings, Qt
+from PySide6.QtWidgets import QApplication
+
+import core
+import gui
+
+
+def _load_app_with_stub():
+    if "gradio" in sys.modules and hasattr(sys.modules["gradio"], "Blocks"):
+        import app as web_app
+
+        return web_app
+
+    class _Dummy:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def click(self, *a, **kw):
+            pass
+
+        def launch(self, *a, **kw):
+            pass
+
+    gr = types.SimpleNamespace(
+        Blocks=_Dummy,
+        Markdown=_Dummy,
+        State=_Dummy,
+        Row=_Dummy,
+        Column=_Dummy,
+        File=_Dummy,
+        Textbox=_Dummy,
+        Dropdown=_Dummy,
+        Checkbox=_Dummy,
+        Button=_Dummy,
+        Gallery=_Dummy,
+        Dataframe=_Dummy,
+        Progress=_Dummy,
+        Error=RuntimeError,
+    )
+    sys.modules["gradio"] = gr
+    import app as web_app
+
+    return web_app
+
+
+class TestGUI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qtapp = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self.tmp.name)
+        ini_path = self.td / "settings.ini"
+        self.test_settings = QSettings(str(ini_path), QSettings.Format.IniFormat)
+        self.win = gui.MainWindow()
+        self.win._upd_timer.stop()
+        self.win.settings = self.test_settings
+
+    def tearDown(self):
+        self.win.dirty = False
+        gui.Page.clear_image_cache()
+        self.win.close()
+        self.tmp.cleanup()
+
+    def _make_img(self, name: str, size=(100, 80), color="white") -> Path:
+        p = self.td / name
+        Image.new("RGB", size, color).save(p)
+        return p
+
+    def test_dpapi_round_trip(self):
+        secret = "AIzaSy-test-secret-12345"
+        enc = gui._protect_secret(secret)
+        if sys.platform == "win32":
+            self.assertTrue(enc.startswith(gui._DPAPI_PREFIX))
+            self.assertNotIn(secret, enc)
+        self.assertEqual(gui._unprotect_secret(enc), secret)
+        # Legacy plaintext stays readable
+        self.assertEqual(gui._unprotect_secret("legacy-plain-key"), "legacy-plain-key")
+
+    def test_page_lazy_loading_and_lru_eviction(self):
+        paths = [self._make_img(f"p{i}.png", (40, 40)) for i in range(4)]
+        pages = [gui.Page(str(p)) for p in paths]
+        for p in pages:
+            self.assertIsNone(p._image)
+            self.assertEqual(p.size, (40, 40))
+        with mock.patch.object(gui.Page, "MAX_CACHED_PAGES", 2):
+            pages[0]._pinned = True
+            _ = pages[0].image
+            _ = pages[1].image
+            _ = pages[2].image
+            self.assertIsNotNone(pages[0]._image)  # pinned -> kept
+            self.assertIsNone(pages[1]._image)     # evicted
+            self.assertIsNotNone(pages[2]._image)
+
+    def test_clamp_rect_and_box_item_resize(self):
+        page = gui.Page(str(self._make_img("img.png", (100, 80))))
+        self.assertEqual(self.win._clamp_rect(page, QRectF(99, 79, 20, 20)), (96, 76, 100, 80))
+        self.assertEqual(self.win._clamp_rect(page, QRectF(-10, -5, 3, 2)), (0, 0, 4, 4))
+
+        bi = gui.BoxItem(self.win.view, 0, QRectF(10, 10, 40, 40), empty=False)
+        self.win.view.scene().addItem(bi)
+
+        class FakeEvt:
+            def __init__(self, pos):
+                self._p = pos
+
+            def pos(self):
+                return self._p
+
+            def accept(self):
+                pass
+
+        bi._resize_edges = (True, True, False, False)
+        bi.mouseMoveEvent(FakeEvt(QPointF(200, 200)))
+        self.assertGreaterEqual(bi.rect().width(), 6)
+        self.assertGreaterEqual(bi.rect().height(), 6)
+        self.assertEqual(bi._label.pos(), bi.rect().topLeft())
+
+    def test_shortcuts_are_widget_scoped(self):
+        self.assertGreater(len(self.win._shortcuts), 0)
+        self.assertTrue(all(sc.context() == Qt.ShortcutContext.WidgetShortcut for sc in self.win._shortcuts))
+
+    def test_undo_redo_regions(self):
+        p = self._make_img("u.png")
+        self.win.add_paths([str(p)])
+        page = self.win.page()
+        self.win.on_box_drawn(QRectF(10, 10, 40, 30))
+        self.assertEqual(len(page.regions), 1)
+        self.win.table.selectRow(0)
+        self.win.delete_region()
+        self.assertEqual(len(page.regions), 0)
+        self.win.undo()
+        self.assertEqual(len(page.regions), 1)
+        self.win.redo()
+        self.assertEqual(len(page.regions), 0)
+
+    def test_move_and_remove_page(self):
+        p1 = self._make_img("p1.png")
+        p2 = self._make_img("p2.png")
+        self.win.add_paths([str(p1), str(p2)])
+        self.assertEqual([pg.name for pg in self.win.pages], ["p1.png", "p2.png"])
+        self.win.move_page(0, 1)
+        self.assertEqual([pg.name for pg in self.win.pages], ["p2.png", "p1.png"])
+        self.win.remove_page(0)
+        self.assertEqual([pg.name for pg in self.win.pages], ["p1.png"])
+
+    def test_atomic_save_and_open_with_corrupt_image_and_settings(self):
+        good = self._make_img("good.png")
+        bad = self.td / "bad.png"
+        bad.write_bytes(b"not a real image")
+        self.win.add_paths([str(good)])
+        self.win.cb_dir.setCurrentIndex(self.win.cb_dir.findData("ltr"))
+        self.win.chk_sfx.setChecked(True)
+        proj = self.td / "test.mtproj"
+        self.win.project_path = str(proj)
+        self.assertTrue(self.win.save_project())
+        self.assertTrue(proj.is_file())
+        self.assertEqual(list(self.td.glob("*.tmp")), [])
+
+        # Inject corrupt page entry into saved project and open
+        import json
+
+        data = json.loads(proj.read_text(encoding="utf-8"))
+        data["pages"].append({"path": "bad.png", "abs_path": str(bad), "status": "대기", "error": "", "regions": []})
+        proj.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        self.win.dirty = False
+        with mock.patch("gui.QMessageBox.warning") as warn_mock:
+            self.win.open_project(str(proj))
+        self.assertEqual(len(self.win.pages), 1)
+        self.assertEqual(self.win.pages[0].name, "good.png")
+        self.assertEqual(self.win.cb_dir.currentData(), "ltr")
+        self.assertTrue(self.win.chk_sfx.isChecked())
+        warn_mock.assert_called_once()
+
+    def test_font_edit_and_box_edit_skip_render(self):
+        p1 = self._make_img("f1.png")
+        p2 = self._make_img("f2.png")
+        self.win.add_paths([str(p1), str(p2)])
+        page = self.win.pages[0]
+        other = self.win.pages[1]
+        page.regions = [core.Region(10, 10, 40, 30, "a", "b", "bubble")]
+        page.status = gui.Page.DONE
+        old_res = Image.new("RGB", (100, 80), "white")
+        page.result = old_res
+        other.result = Image.new("RGB", (100, 80), "white")
+        self.win._on_font_edited()
+        self.assertIsNone(other.result)        # inactive page cleared lazily
+        self.assertIsNot(page.result, old_res) # active page re-rendered
+        self.win.act_edit.setChecked(True)
+        with mock.patch.object(self.win, "_ensure_result", side_effect=AssertionError("should skip render in edit mode")):
+            self.win.rerender_current()
+
+    def test_update_menu_and_title_version(self):
+        import updater
+        from version import APP_VERSION
+
+        self.assertIn(f"v{APP_VERSION}", self.win.windowTitle())
+        self.assertTrue(hasattr(self.win, "act_update"))
+        self.assertTrue(hasattr(self.win, "act_auto_update"))
+        info_same = updater.UpdateInfo(current_version=APP_VERSION, latest_version=APP_VERSION, available=False)
+        with mock.patch("gui.QMessageBox.information") as info_mock:
+            self.win._on_update_checked(info_same, manual=True)
+        info_mock.assert_called_once()
+        # Silent background check does not pop up dialogs when already up-to-date
+        with mock.patch("gui.QMessageBox.information") as info_mock:
+            self.win._on_update_checked(info_same, manual=False)
+        info_mock.assert_not_called()
+
+
+class TestCLI(unittest.TestCase):
+    def test_missing_input_exits_nonzero(self):
+        r = subprocess.run([sys.executable, "cli.py", "translate", "nonexistent_dir_xyz"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_help_lists_direction_and_skip_existing(self):
+        r = subprocess.run([sys.executable, "cli.py", "translate", "--help"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("--direction", r.stdout)
+        self.assertIn("--skip-existing", r.stdout)
+
+    def test_glossary_special_chars_and_skip_existing_and_apikey_abort(self):
+        import cli
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src"
+            out_dir = Path(td) / "out"
+            src_dir.mkdir()
+            out_dir.mkdir()
+            for name in ("p1.png", "p2.png", "p3.png"):
+                Image.new("RGB", (20, 20), "white").save(src_dir / name)
+
+            # Pre-create result for p1 to verify --skip-existing
+            Image.new("RGB", (20, 20), "white").save(out_dir / "p1.png")
+            core.save_regions(
+                out_dir / "p1.json",
+                "p1.png",
+                (20, 20),
+                [core.Region(0, 0, 10, 10, "hi", "안녕", "bubble")],
+            )
+
+            args = types.SimpleNamespace(
+                input=str(src_dir),
+                output=str(out_dir),
+                api_key="bad",
+                model="m",
+                glossary="a: b\nc*d?",
+                sfx=False,
+                mode="auto",
+                font=None,
+                detector="gemini",
+                lama=False,
+                direction="ltr",
+                workers=1,
+                skip_existing=True,
+                debug=False,
+            )
+            calls = []
+
+            def fake_ti(img, *a, **kw):
+                calls.append(kw.get("context", ""))
+                raise RuntimeError("API 키 오류: invalid")
+
+            with mock.patch.object(cli, "translate_image", side_effect=fake_ti):
+                with self.assertRaises(SystemExit) as cm:
+                    cli.cmd_translate(args)
+            self.assertEqual(cm.exception.code, 1)
+            # p1 was skipped (context loaded for p2), p2 triggered fast-abort so p3 wasn't called
+            self.assertEqual(len(calls), 1)
+            self.assertIn("hi → 안녕", calls[0])
+
+
+class TestWebApp(unittest.TestCase):
+    def test_pack_unique_stems_and_temp_dir_cap(self):
+        web_app = _load_app_with_stub()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "a.png"
+            Image.new("RGB", (20, 20), "white").save(p)
+            pages = [
+                {
+                    "path": str(p),
+                    "name": "a.png",
+                    "regions": [{"x1": 0, "y1": 0, "x2": 10, "y2": 10, "original": "x", "translation": "y", "kind": "bubble"}],
+                    "mask": np.zeros((20, 20), np.uint8),
+                },
+                {"path": str(p), "name": "A.jpg", "regions": [], "mask": None},
+            ]
+            outs = [Image.new("RGB", (20, 20), "white"), Image.new("RGB", (20, 20), "white")]
+            for _ in range(5):
+                z = web_app._pack(pages, outs)
+            with zipfile.ZipFile(z) as zf:
+                self.assertEqual(sorted(zf.namelist()), ["A_2.json", "A_2.png", "a.json", "a.png"])
+            self.assertEqual(len(web_app._temp_dirs), 3)
+            web_app._cleanup_temp_dirs()
+
+    def test_run_propagates_context_names_rtl_and_rerender_forwards_mask_lama_kind(self):
+        web_app = _load_app_with_stub()
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "1.png"
+            p2 = Path(td) / "2.png"
+            Image.new("RGB", (20, 20), "white").save(p1)
+            Image.new("RGB", (20, 20), "white").save(p2)
+            seen = []
+
+            def fake_ti(img, api_key, model, gl, sfx, **kw):
+                seen.append((gl, kw.get("context"), kw.get("rtl")))
+                if len(seen) == 1:
+                    kw["names_out"].append(("ゾロ", "조로"))
+                    kw["mask_out"].append(np.zeros((20, 20), np.uint8))
+                    return img, [core.Region(0, 0, 10, 10, "src1", "번역1", "bubble")]
+                return img, []
+
+            with mock.patch.object(web_app, "translate_image", side_effect=fake_ti):
+                _, _, _, pages = web_app.run(
+                    [str(p2), str(p1)], "dummy", "m", "", False, direction="ltr", progress=lambda *a, **kw: None
+                )
+            self.assertEqual(seen[0][2], False)
+            self.assertIn("ゾロ = 조로", seen[1][0])
+            self.assertIn("src1 → 번역1", seen[1][1])
+
+            rcalls = []
+
+            def fake_render(img, regions, text_mask=None, use_lama=False):
+                rcalls.append((regions[0].kind if regions else None, text_mask is not None, use_lama))
+                return img
+
+            with mock.patch.object(web_app, "render", side_effect=fake_render):
+                web_app.rerender([[1, 1, "sfx", "src1", "쾅"], ["bad", "row", "bubble", "", ""]], pages, lama=True)
+            self.assertEqual(rcalls[0], ("sfx", True, True))
+            web_app._cleanup_temp_dirs()
+
+
+if __name__ == "__main__":
+    unittest.main()

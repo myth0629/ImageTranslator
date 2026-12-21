@@ -22,6 +22,7 @@ from core import (
     merge_glossary,
     draw_debug,
     load_regions,
+    natural_key,
     render,
     save_regions,
     translate_image,
@@ -31,17 +32,11 @@ from core import (
 IMG_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
-def _natural_key(p: Path):
-    import re
-
-    return [(0, int(t), '') if t.isdigit() else (1, 0, t.lower()) for t in re.split(r"(\d+)", p.stem)] + [(-1, 0, p.suffix)]
-
-
 def cmd_translate(args):
     src = Path(args.input)
     if not src.exists():
         sys.exit(f"입력 경로를 찾을 수 없습니다: {src}")
-    files = sorted((p for p in src.iterdir() if p.suffix.lower() in IMG_EXT), key=_natural_key) if src.is_dir() else [src]
+    files = sorted((p for p in src.iterdir() if p.suffix.lower() in IMG_EXT), key=natural_key) if src.is_dir() else [src]
     if not files:
         sys.exit("번역할 이미지가 없습니다.")
     out_dir = Path(args.output)
@@ -73,6 +68,7 @@ def cmd_translate(args):
     done: dict[int, list] = {}
     failed = 0
     lock = threading.Lock()
+    stop_event = threading.Event()
     workers = max(1, args.workers)
     used_stems: set[str] = set()
     stems = [unique_stem(f.name, used_stems) for f in files]
@@ -86,6 +82,20 @@ def cmd_translate(args):
 
     def one(i: int, f: Path):
         nonlocal failed
+        if stop_event.is_set():
+            return
+        stem = stems[i]
+        out_png = out_dir / f"{stem}.png"
+        out_json = out_dir / f"{stem}.json"
+        if args.skip_existing and out_png.is_file() and out_json.is_file():
+            try:
+                existing_regs = load_regions(out_json)
+            except Exception:
+                existing_regs = []
+            with lock:
+                done[i] = existing_regs
+            print(f"[{i + 1}/{len(files)}] {f.name} 건너뜀 (이미 존재)")
+            return
         print(f"[{i + 1}/{len(files)}] {f.name} 시작")
         names: list = []
         try:
@@ -106,19 +116,26 @@ def cmd_translate(args):
                 names_out=names,
                 detector=args.detector,
                 use_lama=args.lama,
+                stop_event=stop_event,
+                rtl=(args.direction == "rtl"),
             )
+        except InterruptedError:
+            return
         except Exception as e:
             with lock:
                 failed += 1
             print(f"  {f.name} 실패: {e}")
+            if "API 키 오류" in str(e):
+                if not stop_event.is_set():
+                    stop_event.set()
+                    print("API 키 오류로 남은 페이지 번역을 중단합니다.")
             return
         with lock:
             done[i] = regions
             for k, v in names:
                 auto_names.setdefault(k, v)
-        stem = stems[i]
-        result.save(out_dir / f"{stem}.png")
-        save_regions(out_dir / f"{stem}.json", f.name, img.size, regions)
+        result.save(out_png)
+        save_regions(out_json, f.name, img.size, regions)
         if args.debug:
             draw_debug(img, regions).save(out_dir / f"{stem}_boxes.png")
         print(f"  {f.name} 완료 ({len(regions)}개)")
@@ -163,10 +180,17 @@ def main():
         default="auto",
         help="auto=페이지 전송 후 차단되면 텍스트만 / page=페이지만 / text=말풍선만 잘라서 전송",
     )
+    t.add_argument(
+        "--direction",
+        choices=["rtl", "ltr"],
+        default="rtl",
+        help="읽기 방향: rtl=오른쪽→왼쪽(일본 만화, 기본) / ltr=왼쪽→오른쪽(웹툰·영미·중국)",
+    )
     t.add_argument("--font", help="한글 폰트 경로 (.ttf/.otf)")
     t.add_argument("--detector", choices=["gemini", "local"], default="gemini", help="글자 위치 찾기: gemini / local(로컬 감지 모델, 더 정확)")
     t.add_argument("--lama", action="store_true", help="그림 위 글자를 LaMa로 지우기")
     t.add_argument("--workers", type=int, default=2, help="동시에 번역할 페이지 수 (기본 2)")
+    t.add_argument("--skip-existing", action="store_true", help="이미 결과(.png/.json)가 있으면 건너뜀")
     t.add_argument("--debug", action="store_true", help="감지 박스 확인용 이미지도 저장")
     t.set_defaults(func=cmd_translate)
 

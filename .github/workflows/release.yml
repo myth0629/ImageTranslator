@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Build version override (e.g. 0.1.0). Leave empty to use version.py."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies and PyInstaller
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Determine and sync version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $ver = $tag.TrimStart("v", "V")
+          } elseif ("${{ inputs.version }}") {
+            $ver = "${{ inputs.version }}".TrimStart("v", "V")
+          } else {
+            $ver = (python -c "import version; print(version.APP_VERSION)").Trim()
+          }
+          if (-not $ver) { throw "Failed to determine version." }
+          python -c "from pathlib import Path; import re; p = Path('version.py'); s = p.read_text('utf-8'); p.write_text(re.sub(r'APP_VERSION\s*=\s*\"[^\"]+\"', 'APP_VERSION = \"$ver\"', s), 'utf-8')"
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=v$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Release version: $ver"
+
+      - name: Syntax check
+        run: python -m py_compile core.py models.py gui.py cli.py app.py version.py updater.py
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+      - name: Build EXE with PyInstaller
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --collect-binaries onnxruntime --name ImageTranslator gui.py
+          if (-not (Test-Path "dist\ImageTranslator\ImageTranslator.exe")) {
+            throw "PyInstaller did not produce dist\ImageTranslator\ImageTranslator.exe"
+          }
+          Copy-Item -Path "fonts" -Destination "dist\ImageTranslator\fonts" -Recurse -Force
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path "dist\release" | Out-Null
+          $zip = "dist\release\ImageTranslator-v$ver-win64-portable.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "dist\ImageTranslator\*" -DestinationPath $zip -CompressionLevel Optimal
+
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source } else { throw "ISCC.exe not found." }
+          }
+          & $iscc "/DAppVersion=$ver" "installer\ImageTranslator.iss"
+          $setup = "dist\release\ImageTranslator-Setup-v$ver.exe"
+          if (-not (Test-Path $setup)) {
+            throw "Inno Setup did not produce $setup"
+          }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "dist\release" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($f.Name)"
+          }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist\release") "SHA256SUMS.txt"), ($lines -join "`n") + "`n", $utf8NoBom)
+          Get-Content "dist\release\SHA256SUMS.txt"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImageTranslator-v${{ steps.ver.outputs.version }}
+          path: dist/release/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $files = (Get-ChildItem -Path "dist\release" -File).FullName
+          gh release create $tag $files --title "ImageTranslator $tag" --generate-notes
