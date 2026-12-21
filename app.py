@@ -93,7 +93,7 @@ def run(
     if detector == "local" or lama:
         import models
 
-        for k in (["detector"] if detector == "local" else []) + (["lama"] if lama else []):
+        for k in (list(models.LOCAL_DETECTOR_KEYS) if detector == "local" else []) + (["lama"] if lama else []):
             progress(0, desc=f"{models.MODELS[k]['label']} 다운로드 중…")
             models.ensure(k)
     pages, outputs = [], []

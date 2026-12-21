@@ -51,10 +51,13 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QSplitter,
+    QStyle,
     QStyledItemDelegate,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -68,6 +71,7 @@ from core import (
     WARN_TEXT,
     Region,
     build_context,
+    detect_regions,
     format_usage,
     merge_glossary,
     merge_usage,
@@ -77,6 +81,7 @@ from core import (
     save_regions,
     translate_crops,
     translate_image,
+    translate_regions,
     unique_stem,
 )
 import models
@@ -187,6 +192,7 @@ def _unprotect_secret(blob: str) -> str:
 
 class Page:
     WAIT, RUNNING, DONE, FAILED = "대기", "번역 중…", "완료", "실패"
+    SCANNED = "박스 확인"  # 1차 스캔으로 박스만 잡힌 상태 (번역 전)
     MAX_CACHED_PAGES = 12
     MAX_UNDO = 50
     _image_lru: OrderedDict[int, "Page"] = OrderedDict()
@@ -266,7 +272,7 @@ class Page:
 
     @property
     def has_output(self) -> bool:
-        return self.status == Page.DONE or bool(self.regions)
+        return self.status == Page.DONE or (bool(self.regions) and self.status != Page.SCANNED)
 
 
 # ---------------------------------------------------------------------------
@@ -396,9 +402,11 @@ class ImageView(QGraphicsView):
     box_changed = Signal(int, QRectF)
     box_selected = Signal(int)
     box_drawn = Signal(QRectF)
+    zoom_changed = Signal(float)
 
     def __init__(self):
         super().__init__()
+        self.drop_hover = False
         self.setScene(QGraphicsScene(self))
         self.pix_item = QGraphicsPixmapItem()
         self.pix_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
@@ -453,6 +461,51 @@ class ImageView(QGraphicsView):
         s = (self.viewport().width() - 4) / r.width()
         self.scale(s, s)
         self.centerOn(r.width() / 2, 0)
+        self.zoom_changed.emit(self.transform().m11())
+
+    def actual_size(self):
+        if not self._has_image:
+            return
+        self.resetTransform()
+        self.zoom_changed.emit(1.0)
+
+    def set_drop_hover(self, on: bool):
+        if self.drop_hover != on:
+            self.drop_hover = on
+            self.viewport().update()
+
+    def drawForeground(self, painter: QPainter, rect: QRectF):
+        super().drawForeground(painter, rect)
+        if self._has_image and not self.drop_hover:
+            return
+        painter.save()
+        painter.resetTransform()
+        vp = QRectF(self.viewport().rect()).adjusted(24, 24, -24, -24)
+        if self.drop_hover:
+            painter.fillRect(vp, QColor(60, 140, 255, 40))
+        pen = QPen(QColor(120, 170, 255) if self.drop_hover else QColor(110, 110, 118), 2, Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(vp, 14, 14)
+        if not self._has_image or self.drop_hover:
+            f = QFont(self.font())
+            f.setPointSize(f.pointSize() + 6)
+            f.setBold(True)
+            painter.setFont(f)
+            painter.setPen(QColor(225, 225, 230))
+            title = "여기에 놓으면 추가됩니다" if self.drop_hover else "이미지나 폴더를 여기에 끌어다 놓으세요"
+            painter.drawText(vp.adjusted(0, -40, 0, -40), Qt.AlignmentFlag.AlignCenter, title)
+            if not self.drop_hover:
+                f.setPointSize(f.pointSize() - 6)
+                f.setBold(False)
+                painter.setFont(f)
+                painter.setPen(QColor(160, 160, 168))
+                painter.drawText(
+                    vp.adjusted(0, 30, 0, 30),
+                    Qt.AlignmentFlag.AlignCenter,
+                    "Ctrl+I 이미지 추가 · Ctrl+O 프로젝트 열기\nPNG · JPG · WEBP · BMP, 프로젝트(.mtproj)",
+                )
+        painter.restore()
 
     def highlight(self, r: Region | None):
         if r is None or self.edit_mode:
@@ -542,7 +595,10 @@ class ImageView(QGraphicsView):
     def wheelEvent(self, e):
         if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
             f = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
-            self.scale(f, f)
+            z = self.transform().m11() * f
+            if 0.05 <= z <= 8:
+                self.scale(f, f)
+                self.zoom_changed.emit(self.transform().m11())
         else:
             super().wheelEvent(e)
 
@@ -643,8 +699,51 @@ class TranslateWorker(QThread):
         cache: dict = {}
         usage: dict = {}
         try:
+            task = self.opts.get("task", "translate")
+            if task == "scan":
+                regions, mask = detect_regions(
+                    page.image,
+                    rtl=self.opts.get("rtl", True),
+                    log=lambda m, n=page.name: self.log.emit(f"{n}: {m.strip()}"),
+                    stop_event=self._stop_event,
+                )
+                self.page_done.emit(idx, None, regions, {"mask": mask, "scanned": True})
+                return
             with self._lock:
                 glossary = merge_glossary(self.opts["glossary"], self.auto if self.opts["collect_names"] else {})
+            if task == "boxes":
+                src = [Region.from_dict(r.to_dict()) for r in page.regions]
+                regions, skipped = translate_regions(
+                    page.image,
+                    src,
+                    self.opts["api_key"],
+                    self.opts["model"],
+                    glossary,
+                    self.opts["sfx"],
+                    log=lambda m, n=page.name: self.log.emit(f"{n}: {m.strip()}"),
+                    mode=self.opts["mode"],
+                    context=self._context_for(idx),
+                    names_out=names,
+                    stop_event=self._stop_event,
+                    rtl=self.opts.get("rtl", True),
+                    thinking_level=self.opts.get("thinking_level"),
+                )
+                mask = page.text_mask
+                out = render(
+                    page.image,
+                    regions,
+                    self.opts["font"] or None,
+                    mask,
+                    self.opts["use_lama"],
+                    cache,
+                    font_map=self.opts.get("font_map"),
+                )
+                with self._lock:
+                    self.fresh[idx] = regions
+                    for k, v in names:
+                        self.auto.setdefault(k, v)
+                self.page_done.emit(idx, out, regions, {"names": names, "mask": mask, "cache": cache, "skipped": skipped})
+                return
             out, regions = translate_image(
                 page.image,
                 self.opts["api_key"],
@@ -985,6 +1084,7 @@ class MainWindow(QMainWindow):
         a.triggered.connect(slot)
         if shortcut:
             a.setShortcut(QKeySequence(shortcut))
+            a.setToolTip(f"{text.rstrip('…')} ({QKeySequence(shortcut).toString(QKeySequence.SequenceFormat.NativeText)})")
         a.setCheckable(checkable)
         self.addAction(a)
         return a
@@ -1030,13 +1130,38 @@ class MainWindow(QMainWindow):
         help_menu.addAction(self._act(f"정보 (v{APP_VERSION})", self.show_about))
 
         tb = QToolBar("도구")
+        tb.setObjectName("mainToolbar")
         tb.setMovable(False)
-        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        tb.setIconSize(QSize(18, 18))
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.addToolBar(tb)
+        self.toolbar = tb
         tb.addAction(self.act_add)
         tb.addAction(self.act_folder)
         self.act_clear = self._act("목록 비우기", self.clear_pages)
         tb.addAction(self.act_clear)
+        tb.addSeparator()
+        self.act_scan = self._act("박스 찾기", lambda: self.start_scan(all_pages=True), "Ctrl+D")
+        self.act_scan.setToolTip(
+            "1단계 · 박스 찾기 (Ctrl+D)\nPC의 감지 모델로 대사 위치만 찾습니다 (API 사용 안 함).\n"
+            "박스가 없는 페이지 전체 대상 · ▾ 메뉴에서 현재 페이지만"
+        )
+        self.act_scan_one = self._act("현재 페이지만 박스 찾기", lambda: self.start_scan(all_pages=False))
+        self.act_box_tr = self._act("박스 기준 번역", lambda: self.start_box_translate(all_pages=True), "Ctrl+Shift+F5")
+        self.act_box_tr.setToolTip(
+            "2단계 · 박스 기준 번역 (Ctrl+Shift+F5)\n박스 위치는 그대로 두고 Gemini로 번역만 받습니다.\n"
+            "'박스 확인' 상태 페이지 전체 대상 · ▾ 메뉴에서 현재 페이지만"
+        )
+        self.act_box_tr_one = self._act("현재 페이지만 박스 기준 번역", lambda: self.start_box_translate(all_pages=False))
+        tb.addAction(self.act_scan)
+        tb.addAction(self.act_box_tr)
+        for act, sub in ((self.act_scan, self.act_scan_one), (self.act_box_tr, self.act_box_tr_one)):
+            w = tb.widgetForAction(act)
+            if isinstance(w, QToolButton):
+                menu = QMenu(w)
+                menu.addAction(sub)
+                w.setMenu(menu)
+                w.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         tb.addSeparator()
         self.act_all = self._act("전체 번역", lambda: self.start_translate(all_pages=True), "F5")
         self.act_one = self._act("현재 페이지 번역", lambda: self.start_translate(all_pages=False), "Ctrl+T")
@@ -1054,6 +1179,26 @@ class MainWindow(QMainWindow):
         tb.addAction(self.act_boxes)
         tb.addSeparator()
         tb.addAction(self.act_export)
+
+        sp = QStyle.StandardPixmap
+        icons = {
+            self.act_add: sp.SP_FileIcon,
+            self.act_folder: sp.SP_DirOpenIcon,
+            self.act_clear: sp.SP_DialogResetButton,
+            self.act_all: sp.SP_MediaPlay,
+            self.act_one: sp.SP_ArrowForward,
+            self.act_stop: sp.SP_MediaStop,
+            self.act_edit: sp.SP_FileDialogDetailedView,
+            self.act_boxes: sp.SP_BrowserReload,
+            self.act_export: sp.SP_DialogSaveButton,
+            self.act_scan: sp.SP_FileDialogContentsView,
+            self.act_box_tr: sp.SP_DialogApplyButton,
+        }
+        for a, ic in icons.items():
+            a.setIcon(self.style().standardIcon(ic))
+        btn = tb.widgetForAction(self.act_all)
+        if isinstance(btn, QToolButton):
+            btn.setObjectName("primaryAction")
 
     def _build_body(self):
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -1091,36 +1236,76 @@ class MainWindow(QMainWindow):
         cl = QVBoxLayout(center)
         cl.setContentsMargins(0, 0, 0, 0)
         bar = QHBoxLayout()
+        bar.setContentsMargins(4, 4, 4, 2)
+        self.btn_prev = QPushButton("◀")
+        self.btn_prev.setToolTip("이전 페이지 (PgUp)")
+        self.btn_prev.setFixedWidth(32)
+        self.btn_prev.clicked.connect(lambda: self.goto_page(-1))
+        self.lbl_page = QLabel("- / -")
+        self.lbl_page.setMinimumWidth(56)
+        self.lbl_page.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.btn_next = QPushButton("▶")
+        self.btn_next.setToolTip("다음 페이지 (PgDn)")
+        self.btn_next.setFixedWidth(32)
+        self.btn_next.clicked.connect(lambda: self.goto_page(1))
+        bar.addWidget(self.btn_prev)
+        bar.addWidget(self.lbl_page)
+        bar.addWidget(self.btn_next)
+        bar.addSpacing(12)
         self.btn_orig = QPushButton("원본")
         self.btn_res = QPushButton("결과")
+        self.btn_orig.setToolTip("원본 보기 (Space로 전환)")
+        self.btn_res.setToolTip("번역 결과 보기 (Space로 전환)")
         for b in (self.btn_orig, self.btn_res):
             b.setCheckable(True)
-            b.setMinimumWidth(70)
+            b.setMinimumWidth(64)
         self.btn_res.setChecked(True)
         grp = QButtonGroup(self)
         grp.addButton(self.btn_orig)
         grp.addButton(self.btn_res)
         grp.buttonClicked.connect(lambda *_: self.refresh_view(keep_view=True))
         btn_fit = QPushButton("폭 맞춤")
+        btn_fit.setToolTip("이미지를 창 폭에 맞춤")
         btn_fit.clicked.connect(lambda: self.view.fit_width())
+        btn_100 = QPushButton("100%")
+        btn_100.setToolTip("실제 크기")
+        btn_100.clicked.connect(lambda: self.view.actual_size())
+        self.lbl_zoom = QLabel("")
+        self.lbl_zoom.setObjectName("mutedLabel")
+        self.lbl_zoom.setMinimumWidth(44)
         bar.addWidget(self.btn_orig)
         bar.addWidget(self.btn_res)
         bar.addSpacing(12)
         bar.addWidget(btn_fit)
+        bar.addWidget(btn_100)
+        bar.addWidget(self.lbl_zoom)
         bar.addStretch()
         self.hint = QLabel()
+        self.hint.setObjectName("mutedLabel")
         bar.addWidget(self.hint)
         cl.addLayout(bar)
         self.view = ImageView()
+        self.view.setAcceptDrops(False)
+        self.view.zoom_changed.connect(lambda z: self.lbl_zoom.setText(f"{z * 100:.0f}%"))
         self.view.box_changed.connect(self.on_box_changed)
         self.view.box_selected.connect(self.on_box_selected)
         self.view.box_drawn.connect(self.on_box_drawn)
         cl.addWidget(self.view)
         split.addWidget(center)
 
-        right = QSplitter(Qt.Orientation.Vertical)
-        settings_box = QGroupBox("설정")
+        self.right_tabs = QTabWidget()
+        self.right_tabs.setDocumentMode(True)
+        settings_box = QWidget()
         form = QFormLayout(settings_box)
+        form.setContentsMargins(12, 12, 12, 12)
+        form.setVerticalSpacing(8)
+        adv_box = QWidget()
+        adv = QFormLayout(adv_box)
+        adv.setContentsMargins(12, 12, 12, 12)
+        adv.setVerticalSpacing(8)
+        gl_box = QWidget()
+        gl = QVBoxLayout(gl_box)
+        gl.setContentsMargins(12, 12, 12, 12)
         key_row = QHBoxLayout()
         self.ed_key = QLineEdit()
         self.ed_key.setEchoMode(QLineEdit.EchoMode.Password)
@@ -1165,24 +1350,24 @@ class MainWindow(QMainWindow):
             "자동: 페이지를 통째로 보내 문맥까지 보고 번역, 안전 필터에 막히면 말풍선만 잘라서 재시도\n"
             "텍스트만: 그림은 보내지 않고 글자 부분만 잘라서 전송 (효과음은 번역 안 됨)"
         )
-        form.addRow("전송 방식", self.cb_mode)
+        adv.addRow("전송 방식", self.cb_mode)
         self.cb_dir = QComboBox()
         self.cb_dir.addItem("오른쪽 → 왼쪽 (일본 만화)", "rtl")
         self.cb_dir.addItem("왼쪽 → 오른쪽 (웹툰·영미·중국)", "ltr")
         form.addRow("읽기 방향", self.cb_dir)
         self.cb_detector = QComboBox()
         self.cb_detector.addItem("Gemini가 찾기 (설치 불필요)", "gemini")
-        self.cb_detector.addItem(f"로컬 감지 모델 (더 정확 · {models.MODELS['detector']['size_mb']}MB)", "local")
+        self.cb_detector.addItem(f"로컬 감지 모델 (더 정확 · {sum(models.MODELS[k]['size_mb'] for k in models.LOCAL_DETECTOR_KEYS)}MB)", "local")
         self.cb_detector.setToolTip(
             "로컬 감지 모델: 글자 위치와 글자 픽셀을 PC에서 정확히 찾고, Gemini는 번호 붙은 박스를 보고 번역만 함\n"
             "→ 박스 어긋남이 줄고 원문이 더 깔끔하게 지워짐. 텍스트만 모드에서도 그림 위 글자를 찾음"
         )
         self.cb_detector.activated.connect(self.on_detector_changed)
-        form.addRow("위치 찾기", self.cb_detector)
+        adv.addRow("위치 찾기", self.cb_detector)
         self.chk_lama = QCheckBox(f"LaMa로 그림 위 글자 지우기 ({models.MODELS['lama']['size_mb']}MB)")
         self.chk_lama.setToolTip("효과음·그림 위 글자를 지운 자리를 AI로 자연스럽게 복원 (말풍선은 원래대로 배경색 채움)")
         self.chk_lama.toggled.connect(self.on_lama_toggled)
-        form.addRow("", self.chk_lama)
+        adv.addRow("", self.chk_lama)
         self.cb_device = QComboBox()
         self.cb_device.addItem(f"자동 ({models.active_device_label()})", "auto")
         self.cb_device.addItem("CPU만 사용", "cpu")
@@ -1191,7 +1376,7 @@ class MainWindow(QMainWindow):
             "DirectML(Windows GPU) 또는 CUDA가 설치되어 있으면 자동 가속하며, 오류 시 CPU로 자동 대체합니다."
         )
         self.cb_device.activated.connect(self.on_device_changed)
-        form.addRow("가속 장치", self.cb_device)
+        adv.addRow("가속 장치", self.cb_device)
         self.sp_workers = QSpinBox()
         self.sp_workers.setRange(1, 6)
         self.sp_workers.setValue(2)
@@ -1200,7 +1385,7 @@ class MainWindow(QMainWindow):
             "여러 페이지를 동시에 번역합니다. 무료 API는 분당 요청 수 제한이 있어 2~3이 적당 (초과 시 자동으로 기다렸다 재시도)\n"
             "동시에 돌리면 '앞 페이지 문맥'은 이미 끝난 가장 가까운 앞 페이지를 사용합니다"
         )
-        form.addRow("동시 번역", self.sp_workers)
+        adv.addRow("동시 번역", self.sp_workers)
         font_row = QHBoxLayout()
         self.ed_font = QLineEdit()
         self.ed_font.setPlaceholderText("자동 (fonts 폴더 → 맑은 고딕)")
@@ -1210,7 +1395,7 @@ class MainWindow(QMainWindow):
         btn_font.clicked.connect(lambda: self._pick_font_into(self.ed_font))
         font_row.addWidget(self.ed_font)
         font_row.addWidget(btn_font)
-        form.addRow("대사 폰트", font_row)
+        adv.addRow("대사 폰트", font_row)
 
         fn_row = QHBoxLayout()
         self.ed_font_narration = QLineEdit()
@@ -1221,7 +1406,7 @@ class MainWindow(QMainWindow):
         btn_fn.clicked.connect(lambda: self._pick_font_into(self.ed_font_narration))
         fn_row.addWidget(self.ed_font_narration)
         fn_row.addWidget(btn_fn)
-        form.addRow("나레이션 폰트", fn_row)
+        adv.addRow("나레이션 폰트", fn_row)
 
         fs_row = QHBoxLayout()
         self.ed_font_sfx = QLineEdit()
@@ -1232,31 +1417,49 @@ class MainWindow(QMainWindow):
         btn_fs.clicked.connect(lambda: self._pick_font_into(self.ed_font_sfx))
         fs_row.addWidget(self.ed_font_sfx)
         fs_row.addWidget(btn_fs)
-        form.addRow("효과음 폰트", fs_row)
+        adv.addRow("효과음 폰트", fs_row)
         self.chk_sfx = QCheckBox("효과음(그림 위 글자)도 번역")
         form.addRow("", self.chk_sfx)
         self.chk_context = QCheckBox("앞 페이지 대사를 문맥으로 함께 보내기")
         self.chk_context.setChecked(True)
         form.addRow("", self.chk_context)
+        key_help = QLabel('<a href="https://aistudio.google.com/apikey">API 키 발급받기 (Google AI Studio)</a>')
+        key_help.setOpenExternalLinks(True)
+        form.addRow("", key_help)
+        more = QLabel("전송 방식·로컬 감지 모델·폰트 등은 [고급] 탭에 있습니다.")
+        more.setObjectName("mutedLabel")
+        more.setWordWrap(True)
+        form.addRow("", more)
         self.ed_glossary = QPlainTextEdit()
         self.ed_glossary.setPlaceholderText("직접 적는 용어집 (우선 적용)\n예) ルフィ = 루피\n주인공은 반말, 선생님은 존댓말")
-        self.ed_glossary.setFixedHeight(72)
+        self.ed_glossary.setMinimumHeight(90)
         self.ed_glossary.textChanged.connect(self.mark_dirty)
-        form.addRow("용어집", self.ed_glossary)
+        lbl_g = QLabel("직접 적는 용어집 · 말투 지시 (자동 수집보다 우선)")
+        lbl_g.setObjectName("sectionLabel")
+        gl.addWidget(lbl_g)
+        gl.addWidget(self.ed_glossary, 1)
+        gl.addSpacing(10)
         auto_box = QVBoxLayout()
         self.chk_names = QCheckBox("고유명사 자동 수집 → 다음 페이지에 적용")
         self.chk_names.setChecked(True)
         self.ed_auto = QPlainTextEdit()
         self.ed_auto.setPlaceholderText("번역하면서 등장인물·지명 등이 '원문 = 번역' 형태로 쌓입니다.\n틀린 건 고치거나 지우세요.")
-        self.ed_auto.setFixedHeight(72)
+        self.ed_auto.setMinimumHeight(90)
         self.ed_auto.textChanged.connect(self.mark_dirty)
+        lbl_a = QLabel("자동 수집된 고유명사")
+        lbl_a.setObjectName("sectionLabel")
+        auto_box.addWidget(lbl_a)
         auto_box.addWidget(self.chk_names)
-        auto_box.addWidget(self.ed_auto)
-        form.addRow("자동 용어", auto_box)
-        right.addWidget(settings_box)
+        auto_box.addWidget(self.ed_auto, 1)
+        gl.addLayout(auto_box, 1)
 
-        table_box = QGroupBox("번역문 (더블클릭 수정 · Enter 확정 · Shift+Enter 줄바꿈)")
+        table_box = QWidget()
         tl = QVBoxLayout(table_box)
+        tl.setContentsMargins(6, 8, 6, 6)
+        tip = QLabel("더블클릭 수정 · Enter 확정 · Shift+Enter 줄바꿈 · 빨간 줄 = 확인 필요 · 주황 = 번역 비어 있음")
+        tip.setObjectName("mutedLabel")
+        tip.setWordWrap(True)
+        tl.addWidget(tip)
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["#", "종류", "원문", "번역"])
         hh = self.table.horizontalHeader()
@@ -1265,6 +1468,8 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().hide()
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.setWordWrap(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -1285,9 +1490,15 @@ class MainWindow(QMainWindow):
         row_btns.addStretch()
         row_btns.addWidget(self.btn_rerender)
         tl.addLayout(row_btns)
-        right.addWidget(table_box)
-        right.setStretchFactor(1, 1)
-        split.addWidget(right)
+
+        self.right_tabs.addTab(table_box, "번역문")
+        self.right_tabs.addTab(settings_box, "기본 설정")
+        self.right_tabs.addTab(adv_box, "고급")
+        self.right_tabs.addTab(gl_box, "용어집")
+        self.right_tabs.setTabToolTip(1, "API 키 · 모델 · 읽기 방향")
+        self.right_tabs.setTabToolTip(2, "전송 방식 · 위치 찾기 · LaMa · 가속 장치 · 동시 번역 · 폰트")
+        self.right_tabs.setTabToolTip(3, "직접 적는 용어집 · 자동 수집 고유명사")
+        split.addWidget(self.right_tabs)
 
         split.setSizes([220, 820, 520])
         split.setStretchFactor(1, 1)
@@ -1301,6 +1512,10 @@ class MainWindow(QMainWindow):
         for w in (self.view, self.page_list, self.table, self.btn_orig, self.btn_res):
             sc = QShortcut(QKeySequence(Qt.Key.Key_B), w, context=Qt.ShortcutContext.WidgetShortcut)
             sc.activated.connect(self.act_edit.trigger)
+            self._shortcuts.append(sc)
+        for key, step in ((Qt.Key.Key_PageUp, -1), (Qt.Key.Key_PageDown, 1)):
+            sc = QShortcut(QKeySequence(key), self.view, context=Qt.ShortcutContext.WidgetShortcut)
+            sc.activated.connect(lambda s=step: self.goto_page(s))
             self._shortcuts.append(sc)
         for w in (self.view, self.table):
             sc = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), w, context=Qt.ShortcutContext.WidgetShortcut)
@@ -1353,7 +1568,7 @@ class MainWindow(QMainWindow):
         self.chk_context.setChecked(s.value("use_context", True, type=bool))
         self.chk_names.setChecked(s.value("collect_names", True, type=bool))
         det = s.value("detector", "gemini")
-        if det == "local" and not models.is_available("detector"):
+        if det == "local" and not models.any_local_detector():
             det = "gemini"
         self.cb_detector.setCurrentIndex(max(0, self.cb_detector.findData(det)))
         self.chk_lama.blockSignals(True)
@@ -1461,7 +1676,7 @@ class MainWindow(QMainWindow):
                 {
                     "path": rel(p.path),
                     "abs_path": p.path,
-                    "status": p.status if p.status in (Page.DONE, Page.FAILED) else Page.WAIT,
+                    "status": p.status if p.status in (Page.DONE, Page.FAILED, Page.SCANNED) else Page.WAIT,
                     "error": p.error,
                     "regions": [r.to_dict() for r in p.regions],
                     "text_mask": p.encoded_mask(),
@@ -1558,7 +1773,7 @@ class MainWindow(QMainWindow):
                     self.cb_tier.setCurrentIndex(idx)
             if "detector" in ps:
                 det = ps["detector"]
-                if det == "local" and not models.is_available("detector"):
+                if det == "local" and not models.any_local_detector():
                     det = "gemini"
                 idx = self.cb_detector.findData(det)
                 if idx >= 0:
@@ -1794,21 +2009,31 @@ class MainWindow(QMainWindow):
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
             e.acceptProposedAction()
+            self.view.set_drop_hover(True)
+
+    def dragLeaveEvent(self, e):
+        self.view.set_drop_hover(False)
 
     def dropEvent(self, e):
+        self.view.set_drop_hover(False)
         self.add_paths([u.toLocalFile() for u in e.mimeData().urls()])
+
+    def goto_page(self, step: int):
+        row = self.current + step
+        if 0 <= row < len(self.pages):
+            self.page_list.setCurrentRow(row)
 
     def _update_list_item(self, idx: int):
         page = self.pages[idx]
         item = self.page_list.item(idx)
-        mark = {Page.WAIT: "○", Page.RUNNING: "…", Page.DONE: "✓", Page.FAILED: "✗"}.get(page.status, "○")
+        mark = {Page.WAIT: "○", Page.RUNNING: "…", Page.DONE: "✓", Page.FAILED: "✗", Page.SCANNED: "□"}.get(page.status, "○")
         extra = f" · {len(page.regions)}개" if page.regions else ""
         n_warn = sum(1 for r in page.regions if r.warn)
         if n_warn:
             extra += f" · ⚠{n_warn}"
         item.setText(f"{idx + 1}. {page.name}\n{mark} {page.status}{extra}")
         item.setToolTip(page.error or page.path)
-        color = {Page.DONE: QColor(40, 150, 70), Page.FAILED: QColor(200, 50, 50)}.get(page.status)
+        color = {Page.DONE: QColor(40, 150, 70), Page.FAILED: QColor(200, 50, 50), Page.SCANNED: QColor(47, 111, 223)}.get(page.status)
         item.setForeground(color if color else self.palette().text().color())
 
     def select_page(self, row: int):
@@ -1923,8 +2148,8 @@ class MainWindow(QMainWindow):
             self._render_pending = None
             self.view.set_image(None)
             return
-        if self.act_edit.isChecked():
-            # 편집 중에는 원문 위치가 보이도록 원본 위에 박스 표시
+        if self.act_edit.isChecked() or page.status == Page.SCANNED:
+            # 편집 중·1차 스캔 직후에는 원문 위치가 보이도록 원본 위에 박스 표시
             if page._image is not None:
                 self.view.set_image(page._image, keep_view=keep_view)
                 self.view.show_boxes(page.regions, self._selected_row())
@@ -1990,12 +2215,15 @@ class MainWindow(QMainWindow):
                         it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     if c == 3 and not text.strip():
                         it.setBackground(QColor(255, 230, 180))
+                        it.setForeground(QColor(30, 30, 30))
                     self.table.setItem(i, c, it)
                 self._mark_warn_row(i, r)
             self.table.resizeRowsToContents()
             if 0 <= select < len(page.regions):
                 self.table.selectRow(select)
         self._filling_table = False
+        n = len(page.regions) if page else 0
+        self.right_tabs.setTabText(0, f"번역문 ({n})" if n else "번역문")
 
     def _mark_warn_row(self, row: int, r: Region):
         it = self.table.item(row, 0)
@@ -2006,6 +2234,7 @@ class MainWindow(QMainWindow):
         if r.warn:
             it.setText(f"⚠ {row + 1}")
             it.setBackground(QColor(255, 170, 170))
+            it.setForeground(QColor(30, 30, 30))
             tip = WARN_TEXT.get(r.warn, r.warn)
             for c in range(4):
                 if self.table.item(row, c):
@@ -2013,6 +2242,7 @@ class MainWindow(QMainWindow):
         else:
             it.setText(str(row + 1))
             it.setBackground(QColor(0, 0, 0, 0))
+            it.setData(Qt.ItemDataRole.ForegroundRole, None)
             for c in range(4):
                 if self.table.item(row, c):
                     self.table.item(row, c).setToolTip("")
@@ -2081,7 +2311,12 @@ class MainWindow(QMainWindow):
             self._push_undo(page)
             r.translation = item.text()
             self._filling_table = True
-            item.setBackground(QColor(0, 0, 0, 0) if item.text().strip() else QColor(255, 230, 180))
+            if item.text().strip():
+                item.setBackground(QColor(0, 0, 0, 0))
+                item.setData(Qt.ItemDataRole.ForegroundRole, None)
+            else:
+                item.setBackground(QColor(255, 230, 180))
+                item.setForeground(QColor(30, 30, 30))
             self._filling_table = False
             self.table.resizeRowToContents(item.row())
             self._region_changed(page)
@@ -2260,7 +2495,8 @@ class MainWindow(QMainWindow):
     def _api_key(self) -> str:
         key = self.ed_key.text().strip() or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
         if not key:
-            QMessageBox.information(self, "API 키 필요", "오른쪽 설정에 Gemini API 키를 입력하세요.")
+            self.right_tabs.setCurrentIndex(1)
+            QMessageBox.information(self, "API 키 필요", "[기본 설정] 탭에 Gemini API 키를 입력하세요.")
             self.ed_key.setFocus()
         return key
 
@@ -2273,6 +2509,48 @@ class MainWindow(QMainWindow):
         if new:
             text = self.ed_auto.toPlainText().rstrip()
             self.ed_auto.setPlainText((text + "\n" if text else "") + "\n".join(dict.fromkeys(new)))
+
+    def start_scan(self, all_pages: bool):
+        """[1차 스캔] 로컬 감지 모델로 박스만 찾는다. 이후 박스를 고치고 [박스 기준 번역]"""
+        if self._busy() or not self.pages:
+            return
+        if all_pages:
+            indices = [i for i, p in enumerate(self.pages) if not p.regions] or list(range(len(self.pages)))
+        else:
+            indices = [self.current] if self.current >= 0 else []
+        if not indices:
+            return
+        if any(self.pages[i].regions for i in indices) and QMessageBox.question(
+            self, "박스 다시 찾기", "이미 박스/번역이 있는 페이지는 새로 찾은 박스로 바뀝니다 (실행 취소 가능). 계속할까요?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        if not models.local_detector_ready():
+            if models.onnx_ok():
+                QMessageBox.information(self, "감지 모델 필요", "박스 찾기는 PC에서 도는 감지 모델을 사용합니다. 먼저 모델을 받습니다.")
+            self.download_models(models.missing_local_detector())
+            return
+        self._save_settings()
+        opts = {"task": "scan", "rtl": self.cb_dir.currentData() != "ltr", "workers": 1, "auto_glossary": {}, "use_context": False}
+        self._run_worker(indices, opts)
+
+    def start_box_translate(self, all_pages: bool):
+        """[박스 기준 번역] 지금 있는 박스 위치는 그대로 두고 번역만 받는다."""
+        if self._busy():
+            return
+        if all_pages:
+            indices = [i for i, p in enumerate(self.pages) if p.regions and p.status == Page.SCANNED]
+            if not indices:
+                indices = [i for i, p in enumerate(self.pages) if p.regions]
+                if indices and QMessageBox.question(
+                    self, "박스 기준 번역", "박스 확인 상태인 페이지가 없습니다. 박스가 있는 모든 페이지를 다시 번역할까요?"
+                ) != QMessageBox.StandardButton.Yes:
+                    return
+        else:
+            indices = [self.current] if self.page() and self.page().regions else []
+        if not indices:
+            QMessageBox.information(self, "박스 기준 번역", "번역할 박스가 없습니다. 먼저 [박스 찾기]를 하거나 박스 편집(B)으로 박스를 그리세요.")
+            return
+        self._start_translate_task(indices, "boxes")
 
     def start_translate(self, all_pages: bool):
         if self._busy():
@@ -2290,6 +2568,9 @@ class MainWindow(QMainWindow):
             self, "다시 번역", "이미 박스/번역이 있는 페이지는 새 결과로 덮어씁니다. 계속할까요?"
         ) != QMessageBox.StandardButton.Yes:
             return
+        self._start_translate_task(indices, "translate")
+
+    def _start_translate_task(self, indices: list[int], task: str):
         key = self._api_key()
         if not key:
             return
@@ -2311,10 +2592,16 @@ class MainWindow(QMainWindow):
             "detector": self.cb_detector.currentData() or "gemini",
             "use_lama": self.chk_lama.isChecked(),
             "workers": self.sp_workers.value(),
+            "task": task,
         }
-        if opts["detector"] == "local" and not models.is_available("detector"):
-            self.download_models(["detector"])
+        if task == "translate" and opts["detector"] == "local" and not models.local_detector_ready():
+            self.download_models(models.missing_local_detector())
             return
+        self._run_worker(indices, opts)
+
+    def _run_worker(self, indices: list[int], opts: dict):
+        self._task = opts.get("task", "translate")
+        self._skipped_boxes = 0
         self.worker = TranslateWorker(self.pages, indices, opts)
         self.worker.page_started.connect(self.on_page_started)
         self.worker.page_done.connect(self.on_page_done)
@@ -2339,13 +2626,17 @@ class MainWindow(QMainWindow):
     def on_page_started(self, idx: int):
         self.pages[idx].status = Page.RUNNING
         self._update_list_item(idx)
-        self.statusBar().showMessage(f"번역 중: {self.pages[idx].name}")
+        verb = "박스 찾는 중" if getattr(self, "_task", "") == "scan" else "번역 중"
+        self.statusBar().showMessage(f"{verb}: {self.pages[idx].name}")
 
     def on_page_done(self, idx: int, result, regions, extra):
         page = self.pages[idx]
         if page.regions:
             self._push_undo(page)
-        page.result, page.regions, page.status, page.error = result, regions, Page.DONE, ""
+        scanned = bool(extra.get("scanned"))
+        page.result, page.regions, page.error = result, regions, ""
+        page.status = Page.SCANNED if scanned else Page.DONE
+        self._skipped_boxes += int(extra.get("skipped") or 0)
         page.text_mask = extra.get("mask")
         page.cache = extra.get("cache") or {}
         self._merge_names(extra.get("names"))
@@ -2378,7 +2669,16 @@ class MainWindow(QMainWindow):
                 p.status = Page.WAIT
                 self._update_list_item(i)
         self.progress.hide()
-        msg = f"번역 완료: 성공 {self._done_count}장"
+        task = getattr(self, "_task", "translate")
+        if task == "scan":
+            msg = (
+                f"박스 찾기 완료: {self._done_count}장 → 대사 박스를 확인·수정(B)한 뒤 [박스 기준 번역]. "
+                "효과음 번역이 꺼져 있으면 효과음 박스는 번역 때 자동으로 빠집니다"
+            )
+        else:
+            msg = f"번역 완료: 성공 {self._done_count}장"
+            if getattr(self, "_skipped_boxes", 0):
+                msg += f" (번역할 글자가 없어 뺀 박스 {self._skipped_boxes}개)"
         if self._fail_count:
             msg += f", 실패 {self._fail_count}장 (목록에서 마우스를 올리면 오류 내용)"
         if getattr(self, "_session_usage", None) and self._session_usage.get("calls"):
@@ -2388,8 +2688,8 @@ class MainWindow(QMainWindow):
 
     # ===== 로컬 모델 ========================================================
     def on_detector_changed(self, *_):
-        if self.cb_detector.currentData() == "local" and not models.is_available("detector"):
-            if not self.download_models(["detector"]):
+        if self.cb_detector.currentData() == "local" and not models.local_detector_ready():
+            if not self.download_models(models.missing_local_detector()) and not models.any_local_detector():
                 self.cb_detector.setCurrentIndex(self.cb_detector.findData("gemini"))
 
     def on_device_changed(self, *_):
@@ -2443,7 +2743,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _after_download(self):
-        if self.cb_detector.currentData() == "local" and not models.is_available("detector"):
+        if self.cb_detector.currentData() == "local" and not models.any_local_detector():
             self.cb_detector.setCurrentIndex(self.cb_detector.findData("gemini"))
         if self.chk_lama.isChecked() and not models.is_available("lama"):
             self.chk_lama.blockSignals(True)
@@ -2605,6 +2905,10 @@ class MainWindow(QMainWindow):
         self.act_add.setEnabled(not busy)
         self.act_folder.setEnabled(not busy)
         self.act_all.setEnabled(has and not busy)
+        self.act_scan.setEnabled(has and not busy)
+        self.act_scan_one.setEnabled(self.current >= 0 and not busy)
+        self.act_box_tr.setEnabled(not busy and any(p.regions for p in self.pages))
+        self.act_box_tr_one.setEnabled(not busy and bool(cur_page and cur_page.regions))
         self.act_one.setEnabled(self.current >= 0 and not busy)
         self.act_stop.setEnabled(bool(self.worker and self.worker.isRunning()))
         self.act_clear.setEnabled(has and not busy)
@@ -2618,11 +2922,39 @@ class MainWindow(QMainWindow):
         self.btn_page_up.setEnabled(not busy and self.current > 0)
         self.btn_page_down.setEnabled(not busy and 0 <= self.current < len(self.pages) - 1)
         self.btn_page_del.setEnabled(not busy and self.current >= 0)
+        self.btn_prev.setEnabled(self.current > 0)
+        self.btn_next.setEnabled(0 <= self.current < len(self.pages) - 1)
+        self.lbl_page.setText(f"{self.current + 1} / {len(self.pages)}" if self.pages and self.current >= 0 else "- / -")
         self.table.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers
             if busy
             else QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed
         )
+
+
+APP_QSS = """
+QToolBar#mainToolbar { spacing: 4px; padding: 4px 6px; border: none; border-bottom: 1px solid palette(mid); }
+QToolBar#mainToolbar QToolButton { padding: 4px 8px; border-radius: 6px; }
+QToolBar#mainToolbar QToolButton:hover { background: rgba(47, 111, 223, 0.18); }
+QToolBar#mainToolbar QToolButton:checked { background: rgba(47, 111, 223, 0.32); }
+QToolBar#mainToolbar QToolButton#primaryAction { background: #2f6fdf; color: white; font-weight: bold; padding: 4px 12px; }
+QToolBar#mainToolbar QToolButton#primaryAction:hover { background: #3d7cf0; }
+QToolBar#mainToolbar QToolButton#primaryAction:disabled { background: rgba(47, 111, 223, 0.35); color: rgba(255, 255, 255, 0.6); }
+QPushButton { padding: 4px 10px; border-radius: 5px; border: 1px solid palette(mid); background: palette(button); }
+QPushButton:hover { border-color: #2f6fdf; }
+QPushButton:disabled { color: palette(mid); }
+QPushButton:checked { background: #2f6fdf; color: white; border-color: #2a63c8; }
+QLabel#mutedLabel { color: palette(placeholder-text); }
+QLabel#sectionLabel { font-weight: bold; padding-top: 2px; }
+QTabWidget::pane { border: none; }
+QTabBar::tab { padding: 6px 14px; }
+QTabBar::tab:selected { font-weight: bold; }
+QListWidget { border: none; }
+QListWidget::item { padding: 4px; border-radius: 6px; }
+QListWidget::item:selected { background: rgba(47, 111, 223, 0.35); color: palette(text); }
+QTableWidget { border: 1px solid palette(mid); border-radius: 4px; alternate-background-color: rgba(127, 127, 127, 0.10); }
+QHeaderView::section { padding: 4px 6px; border: none; border-bottom: 1px solid palette(mid); background: palette(button); color: palette(button-text); font-weight: bold; }
+"""
 
 
 def _install_crash_hook():
@@ -2651,6 +2983,7 @@ def _install_crash_hook():
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setStyleSheet(APP_QSS)
     _install_crash_hook()
     w = MainWindow()
     w.show()
