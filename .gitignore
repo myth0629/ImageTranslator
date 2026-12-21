@@ -1,0 +1,9 @@
+__pycache__/
+output/
+models/
+build/
+dist/
+*.spec
+*.mtproj
+.env
+*.key

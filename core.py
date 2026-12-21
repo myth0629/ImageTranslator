@@ -1,0 +1,1338 @@
+"""
+만화 자동 번역 + 식질 코어 모듈
+
+파이프라인
+  1) Gemini 비전 모델에 페이지 이미지를 보내 텍스트 위치(box_2d) + 원문 + 한국어 번역을 한 번에 받음
+  2) 박스 안의 글자 픽셀만 골라 마스크를 만들고, 말풍선 배경색으로 채우거나 OpenCV 인페인팅으로 지움
+  3) 지워진 말풍선 내부 영역을 찾아 그 안에 한국어를 자동 줄바꿈/크기 맞춤으로 그려 넣음
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import platform
+import random
+import re
+import threading
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from pydantic import BaseModel, Field
+
+DEFAULT_MODEL = "gemini-3.7-flash"
+MODEL_CHOICES = [
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.5-flash",
+    "gemini-3.1-pro-preview",
+]
+
+# ---------------------------------------------------------------------------
+# 데이터 구조
+# ---------------------------------------------------------------------------
+
+
+class _GeminiRegion(BaseModel):
+    """Gemini 구조화 출력 스키마"""
+
+    box_2d: list[int] = Field(
+        description="[ymin, xmin, ymax, xmax] normalized to 0-1000, tightly around the text glyphs only"
+    )
+    original: str = Field(description="the source text exactly as written")
+    translation: str = Field(description="natural Korean translation")
+    kind: str = Field(description="one of: bubble, narration, sfx, sign")
+
+
+@dataclass
+class Region:
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    original: str
+    translation: str
+    kind: str = "bubble"
+    glyph_size: int = 0  # 원문 글자 크기 추정치(px). 식자 최대 크기 결정에 사용
+    warn: str = ""  # "box_too_big"(감지 박스가 비정상적으로 큼) / "erase_too_wide"(그림을 지울 위험) → 원본 유지
+
+    @property
+    def w(self) -> int:
+        return self.x2 - self.x1
+
+    @property
+    def h(self) -> int:
+        return self.y2 - self.y1
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @staticmethod
+    def from_dict(d: dict) -> "Region":
+        keys = Region.__dataclass_fields__.keys()
+        return Region(**{k: v for k, v in d.items() if k in keys})
+
+
+# ---------------------------------------------------------------------------
+# 1) Gemini: 텍스트 감지 + 번역
+# ---------------------------------------------------------------------------
+
+class _Name(BaseModel):
+    original: str = Field(description="proper noun as written in the source (character, place, attack, organization)")
+    korean: str = Field(description="the Korean rendering you used")
+
+
+class _PageResult(BaseModel):
+    items: list[_GeminiRegion]
+    names: list[_Name] = Field(default_factory=list)
+
+
+PROMPT = """You are a professional comic/manga translator and letterer working into Korean.
+
+Find every piece of readable text in this comic page image:
+speech bubbles, thought bubbles, narration boxes, and handwritten side text{sfx_clause}.
+The source language may be Japanese, Chinese, English or anything else.
+
+Return "items", one per text item:
+- box_2d: [ymin, xmin, ymax, xmax] normalized to 0-1000. Enclose ONLY the text glyphs tightly
+  (not the whole bubble), but make sure no glyph is cut off.
+- original: the text exactly as written (read vertical Japanese top-to-bottom, right-to-left).
+- translation: natural, fluent Korean the way a good Korean scanlation team would write it.
+  * Match each character's personality and speech level (반말/존댓말) consistently.
+  * Read the whole page first so the dialogue flows naturally between panels.
+  * Keep it concise so it fits in the same bubble. No translator notes, no brackets, no romanization.
+  * Use natural Korean onomatopoeia for sound effects.
+- kind: "bubble", "narration", "sfx", or "sign".
+
+Also return "names": every proper noun on this page (character names, nicknames, places,
+techniques, organizations) with the Korean rendering you used, so later pages stay consistent.
+
+Rules:
+- One bubble = one item. Do not split a bubble into separate lines.
+- Each item must cover exactly ONE bubble or caption. NEVER merge text from different bubbles into one item,
+  and never join lines with "/" — return separate items instead. The box must not cover artwork between bubbles.
+- Skip text that is already Korean, page numbers, credits and watermarks.
+- If there is no text, return empty lists.
+{context_clause}{glossary_clause}"""
+
+
+def _glossary_clause(glossary: str) -> str:
+    if not glossary or not glossary.strip():
+        return ""
+    return "\nTranslation glossary from the user (ALWAYS use these renderings):\n" + glossary.strip() + "\n"
+
+
+def _context_clause(context: str) -> str:
+    if not context or not context.strip():
+        return ""
+    return (
+        "\nDialogue from the previous page, for continuity of tone and speech levels "
+        "(do NOT translate it again):\n" + context.strip() + "\n"
+    )
+
+
+def _build_prompt(glossary: str, include_sfx: bool, context: str = "") -> str:
+    sfx = ", and sound effects (SFX) drawn in the art" if include_sfx else " (ignore sound effects drawn in the art)"
+    return PROMPT.format(
+        sfx_clause=sfx, context_clause=_context_clause(context), glossary_clause=_glossary_clause(glossary)
+    )
+
+
+class ContentBlocked(RuntimeError):
+    """Gemini 안전 필터에 걸려 응답이 차단됨"""
+
+
+MODES = {
+    "auto": "자동 (페이지 전송 → 차단되면 텍스트만)",
+    "page": "페이지 전체 전송",
+    "text": "텍스트만 전송 (말풍선만 잘라서)",
+}
+
+
+def _client(api_key: Optional[str]):
+    from google import genai
+    from google.genai import types
+
+    api_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError("Gemini API 키가 없습니다. --api-key 옵션이나 GEMINI_API_KEY 환경변수를 설정하세요.")
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=180_000))
+
+
+def _safety_settings():
+    """API에서 조절 가능한 안전 필터를 모두 가장 낮게. (아동 관련 등 일부 필터는 끌 수 없음)"""
+    from google.genai import types
+
+    cats = [
+        types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+        types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+    ]
+    return [types.SafetySetting(category=c, threshold=types.HarmBlockThreshold.BLOCK_NONE) for c in cats]
+
+
+_BLOCK_FINISH = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "SPII"}
+
+
+def _sleep_interruptible(seconds: float, stop_event: Optional[threading.Event] = None) -> None:
+    if stop_event is not None:
+        if stop_event.wait(seconds):
+            raise InterruptedError("작업이 중지되었습니다.")
+    else:
+        time.sleep(seconds)
+
+
+def _call_gemini(
+    client,
+    model: str,
+    contents: list,
+    schema,
+    retries: int = 3,
+    log: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+):
+    """구조화 출력 호출 + 차단 감지 + 재시도. 차단이면 ContentBlocked (재시도 안 함)."""
+    from google.genai import types
+
+    use_safety = True
+    last_err: Exception | None = None
+    attempt = rate_waits = 0
+    while attempt < retries:
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("작업이 중지되었습니다.")
+        try:
+            cfg = dict(response_mime_type="application/json", response_schema=schema)
+            if use_safety:
+                cfg["safety_settings"] = _safety_settings()
+            resp = client.models.generate_content(
+                model=model, contents=contents, config=types.GenerateContentConfig(**cfg)
+            )
+            pf = getattr(resp, "prompt_feedback", None)
+            if pf is not None and getattr(pf, "block_reason", None):
+                raise ContentBlocked(f"입력 차단 ({pf.block_reason})")
+            cand = (resp.candidates or [None])[0]
+            fr = str(getattr(cand, "finish_reason", "") or "").split(".")[-1]
+            if fr in _BLOCK_FINISH:
+                raise ContentBlocked(f"응답 차단 ({fr})")
+            if resp.parsed is not None:
+                return resp.parsed
+            if not resp.text:
+                raise ContentBlocked("응답이 비어 있음 (필터에 걸렸을 가능성)")
+            return schema(**json.loads(resp.text)) if isinstance(schema, type) else json.loads(resp.text)
+        except (ContentBlocked, InterruptedError):
+            raise
+        except Exception as e:
+            msg = str(e).lower()
+            if use_safety and "safety" in msg and ("400" in msg or "invalid" in msg):
+                use_safety = False  # 이 모델이 안전 설정을 거부하면 설정 없이 다시
+                continue
+            if "api key not valid" in msg or "api_key_invalid" in msg or "permission_denied" in msg:
+                raise RuntimeError(f"API 키 오류: {e}")
+            last_err = e
+            if "429" in msg or "resource_exhausted" in msg or "rate" in msg and "limit" in msg:
+                # 속도 제한: 서버가 알려준 대기 시간(없으면 점점 길게)만큼 쉬고 다시. 일반 재시도 횟수와 별도로 최대 6번
+                rate_waits += 1
+                if rate_waits > 6:
+                    break
+                m = re.search(r"retry(?:delay)?[^0-9]{0,20}(\d+(?:\.\d+)?)\s*s", msg)
+                wait = min(90.0, float(m.group(1))) if m else min(60.0, 5.0 * 2 ** (rate_waits - 1))
+                if log:
+                    log(f"요청 제한(429) — {wait:.0f}초 후 재시도 ({rate_waits}/6)…")
+                _sleep_interruptible(wait + random.uniform(0.5, 2.0), stop_event)
+                continue
+            attempt += 1
+            if attempt < retries:
+                _sleep_interruptible(2 * attempt + random.uniform(0, 1), stop_event)
+    raise RuntimeError(f"Gemini 호출 실패: {last_err}")
+
+
+def _jpeg_part(img: Image.Image):
+    from google.genai import types
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=95)
+    return types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
+
+
+def _names(raw) -> list[tuple[str, str]]:
+    out = []
+    for n in raw or []:
+        n = n if isinstance(n, _Name) else _Name(**n)
+        if n.original.strip() and n.korean.strip():
+            out.append((n.original.strip(), n.korean.strip()))
+    return out
+
+
+def detect_and_translate(
+    image: Image.Image,
+    api_key: Optional[str] = None,
+    model: str = DEFAULT_MODEL,
+    glossary: str = "",
+    include_sfx: bool = False,
+    retries: int = 3,
+    context: str = "",
+    log: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> tuple[list[Region], list[tuple[str, str]]]:
+    """[페이지 모드] 이미지를 통째로 보내 (Region 목록, 고유명사 목록)을 돌려준다."""
+    client = _client(api_key)
+    W, H = image.size
+    res = _call_gemini(
+        client,
+        model,
+        [_jpeg_part(image), _build_prompt(glossary, include_sfx, context)],
+        _PageResult,
+        retries,
+        log=log,
+        stop_event=stop_event,
+    )
+    res = res if isinstance(res, _PageResult) else _PageResult(**res)
+    regions: list[Region] = []
+    for it in res.items:
+        if len(it.box_2d) != 4 or not it.translation.strip():
+            continue
+        ymin, xmin, ymax, xmax = it.box_2d
+        x1, x2 = sorted((int(xmin / 1000 * W), int(xmax / 1000 * W)))
+        y1, y2 = sorted((int(ymin / 1000 * H), int(ymax / 1000 * H)))
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(W, x2), min(H, y2)
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            continue
+        kind = it.kind.strip().lower()
+        if kind == "sfx" and not include_sfx:
+            continue
+        regions.append(Region(x1, y1, x2, y2, it.original, it.translation.strip(), kind))
+    return regions, _names(res.names)
+
+
+# ---------------------------------------------------------------------------
+# 1-B) 텍스트만 모드: 로컬에서 말풍선 찾기 → 말풍선만 잘라서 Gemini로
+# ---------------------------------------------------------------------------
+
+
+def detect_bubbles_local(image: Image.Image) -> list[tuple[int, int, int, int]]:
+    """OpenCV로 흰 말풍선/나레이션 상자를 찾아 그 안의 글자 영역 박스를 돌려준다.
+
+    원리: 밝은 영역(말풍선 내부) 중 크기가 적당하고, 안쪽에 작은 어두운 덩어리(글자)가
+    여러 개 '구멍'으로 박혀 있는 것을 말풍선으로 본다. 그림 위 효과음은 못 찾는다.
+    """
+    gray = np.asarray(image.convert("L"))
+    H, W = gray.shape
+    bright = (gray > 200).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(bright, connectivity=4)
+    page_area = H * W
+    boxes = []
+    for i in range(1, n):
+        x, y, w, h, area = (int(v) for v in stats[i])
+        if area < 0.0015 * page_area or area > 0.12 * page_area or w < 30 or h < 30:
+            continue
+        if x == 0 or y == 0 or x + w >= W or y + h >= H:  # 페이지 여백 등
+            continue
+        comp = (labels[y : y + h, x : x + w] == i).astype(np.uint8)
+        cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        filled = np.zeros_like(comp)
+        cv2.drawContours(filled, cnts, -1, 1, thickness=-1)
+        if filled.sum() / (w * h) < 0.45:  # 말풍선은 대체로 통통한 모양
+            continue
+        holes = (filled & (1 - comp)).astype(np.uint8)
+        ratio = holes.sum() / max(1, filled.sum())
+        if not (0.01 < ratio < 0.45):
+            continue
+        hn, _, hst, _ = cv2.connectedComponentsWithStats(holes, connectivity=8)
+        if hn - 1 < 2:
+            continue
+        sizes = np.maximum(hst[1:, 2], hst[1:, 3])
+        if np.median(sizes) > 0.35 * min(w, h):  # 구멍이 크면 글자가 아니라 그림
+            continue
+        ys, xs = np.nonzero(holes)
+        boxes.append((x + int(xs.min()), y + int(ys.min()), x + int(xs.max()) + 1, y + int(ys.max()) + 1))
+    return boxes
+
+
+def _reading_order(boxes, H: int, rtl: bool = True):
+    """대략적인 읽는 순서: 위→아래 띠로 묶고, 띠 안에서 오른쪽→왼쪽(일본 만화) 정렬"""
+    band = max(1, H // 10)
+    return sorted(boxes, key=lambda b: ((b[1] + b[3]) // 2 // band, -b[2] if rtl else b[0]))
+
+
+class _CropResult(BaseModel):
+    id: int
+    original: str
+    translation: str
+
+
+class _CropPage(BaseModel):
+    items: list[_CropResult]
+    names: list[_Name] = Field(default_factory=list)
+
+
+CROP_PROMPT = """You are a professional comic/manga translator working into Korean.
+The images above are text crops cut out of ONE comic page, numbered in approximate reading order.
+Return "items", one per numbered crop with the same id:
+- original: transcribe the text exactly (vertical Japanese is read top-to-bottom, right-to-left).
+- translation: natural, fluent Korean like a good Korean scanlation team would write.
+  Treat all crops as one continuous conversation so the dialogue flows, keep speech levels (반말/존댓말)
+  consistent, keep it concise enough to fit the same bubble, no notes, brackets or "/" separators.
+- If a crop contains no readable text, or the text is already Korean, return an empty translation.
+Also return "names": proper nouns in these crops with the Korean rendering you used.
+{context_clause}{glossary_clause}"""
+
+
+def translate_crops(
+    image: Image.Image,
+    boxes: list[tuple[int, int, int, int]],
+    api_key: Optional[str] = None,
+    model: str = DEFAULT_MODEL,
+    glossary: str = "",
+    retries: int = 3,
+    context: str = "",
+    log: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> tuple[list[Region], list[tuple[str, str]]]:
+    """[텍스트만 모드] 글자 부분만 잘라서 번호와 함께 보낸다. 그림은 전송되지 않는다.
+    GUI에서 직접 그린 새 박스를 번역할 때도 사용."""
+    if not boxes:
+        return [], []
+    client = _client(api_key)
+    W, H = image.size
+    contents: list = []
+    for i, (x1, y1, x2, y2) in enumerate(boxes, 1):
+        p = 8
+        crop = image.crop((max(0, x1 - p), max(0, y1 - p), min(W, x2 + p), min(H, y2 + p)))
+        if crop.height < 96 and crop.width < 96:  # 작은 글자는 키워서 인식률 향상
+            crop = crop.resize((crop.width * 2, crop.height * 2), Image.LANCZOS)
+        contents += [f"[{i}]", _jpeg_part(crop)]
+    contents.append(
+        CROP_PROMPT.format(context_clause=_context_clause(context), glossary_clause=_glossary_clause(glossary))
+    )
+
+    res = _call_gemini(client, model, contents, _CropPage, retries, log=log, stop_event=stop_event)
+    res = res if isinstance(res, _CropPage) else _CropPage(**res)
+    regions = []
+    for it in res.items:
+        if 1 <= it.id <= len(boxes) and it.translation.strip():
+            x1, y1, x2, y2 = boxes[it.id - 1]
+            regions.append(Region(x1, y1, x2, y2, it.original, it.translation.strip(), "bubble"))
+    return regions, _names(res.names)
+
+
+def translate_text_only(
+    image,
+    api_key=None,
+    model=DEFAULT_MODEL,
+    glossary="",
+    context="",
+    log: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+):
+    boxes = _reading_order(detect_bubbles_local(image), image.height)
+    return translate_crops(image, boxes, api_key, model, glossary, context=context, log=log, stop_event=stop_event)
+
+
+# ---------------------------------------------------------------------------
+# 1-C) 로컬 감지 + 페이지 문맥 번역: 위치는 로컬 모델, 번역은 Gemini가 페이지를 보고
+# ---------------------------------------------------------------------------
+
+
+class _BoxResult(BaseModel):
+    id: int
+    original: str
+    translation: str
+    kind: str = Field(description="one of: bubble, narration, sfx, sign")
+
+
+class _BoxPage(BaseModel):
+    items: list[_BoxResult]
+    names: list[_Name] = Field(default_factory=list)
+
+
+BOX_PROMPT = """You are a professional comic/manga translator and letterer working into Korean.
+
+A text detector has marked the text on this comic page with numbered red boxes.
+Their positions, as [ymin, xmin, ymax, xmax] normalized to 0-1000, are:
+{box_list}
+
+Return "items", one per box id:
+- original: the text inside that box exactly as written (vertical Japanese: top-to-bottom, right-to-left).
+- translation: natural, fluent Korean like a good Korean scanlation team would write.
+  Use the artwork to understand who is speaking, their mood, and the reading order between panels.
+  Keep speech levels (반말/존댓말) consistent per character, keep it concise enough to fit the same bubble,
+  no notes or brackets. Use natural Korean onomatopoeia for sound effects.
+- kind: "bubble", "narration", "sfx", or "sign".
+- Translate each box separately; never use "/" to join text from other boxes.
+- If a box contains no real text (false detection), or the text is already Korean, page numbers,
+  credits or watermarks, return an empty translation.{sfx_clause}
+
+Also return "names": proper nouns on this page with the Korean rendering you used.
+{context_clause}{glossary_clause}"""
+
+
+def _draw_box_markers(image: Image.Image, boxes) -> Image.Image:
+    """박스 바깥쪽에 번호 달린 빨간 테두리를 그린 사본 (글자를 가리지 않게 여백을 둠)"""
+    from PIL import ImageDraw
+
+    im = image.convert("RGB").copy()
+    d = ImageDraw.Draw(im)
+    W, H = im.size
+    lw = max(2, W // 500)
+    fs = max(14, W // 60)
+    try:
+        f = ImageFont.truetype(find_korean_font(), fs)
+    except Exception:
+        f = ImageFont.load_default()
+    for i, (x1, y1, x2, y2) in enumerate(boxes, 1):
+        p = lw + 3
+        d.rectangle((max(0, x1 - p), max(0, y1 - p), min(W - 1, x2 + p), min(H - 1, y2 + p)), outline=(255, 0, 0), width=lw)
+        label = str(i)
+        tw = int(f.getlength(label)) + 6
+        lx, ly = max(0, x1 - p), max(0, y1 - p - fs - 4)
+        if ly < 0:
+            ly = min(H - fs - 4, y2 + p)
+        d.rectangle((lx, ly, lx + tw, ly + fs + 4), fill=(255, 0, 0))
+        d.text((lx + 3, ly + 1), label, fill=(255, 255, 255), font=f)
+    return im
+
+
+def translate_boxes_with_page(
+    image: Image.Image,
+    boxes: list[tuple[int, int, int, int]],
+    api_key: Optional[str] = None,
+    model: str = DEFAULT_MODEL,
+    glossary: str = "",
+    include_sfx: bool = False,
+    retries: int = 3,
+    context: str = "",
+    log: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> tuple[list[Region], list[tuple[str, str]]]:
+    """로컬 감지 박스에 번호를 그려 페이지째 보내고, 번호별 번역을 받는다."""
+    if not boxes:
+        return [], []
+    client = _client(api_key)
+    W, H = image.size
+    box_list = "\n".join(
+        f"{i}: [{int(y1 / H * 1000)}, {int(x1 / W * 1000)}, {int(y2 / H * 1000)}, {int(x2 / W * 1000)}]"
+        for i, (x1, y1, x2, y2) in enumerate(boxes, 1)
+    )
+    sfx = "" if include_sfx else '\n- For sound effects drawn in the art (kind "sfx"), return an empty translation.'
+    prompt = BOX_PROMPT.format(
+        box_list=box_list,
+        sfx_clause=sfx,
+        context_clause=_context_clause(context),
+        glossary_clause=_glossary_clause(glossary),
+    )
+    res = _call_gemini(
+        client, model, [_jpeg_part(_draw_box_markers(image, boxes)), prompt], _BoxPage, retries, log=log, stop_event=stop_event
+    )
+    res = res if isinstance(res, _BoxPage) else _BoxPage(**res)
+    regions = []
+    for it in res.items:
+        kind = (it.kind or "bubble").strip().lower()
+        if 1 <= it.id <= len(boxes) and it.translation.strip() and (include_sfx or kind != "sfx"):
+            x1, y1, x2, y2 = boxes[it.id - 1]
+            regions.append(Region(x1, y1, x2, y2, it.original, it.translation.strip(), kind))
+    return regions, _names(res.names)
+
+
+# ---------------------------------------------------------------------------
+# 용어집 / 문맥 도우미
+# ---------------------------------------------------------------------------
+
+
+def parse_glossary(text: str) -> dict[str, str]:
+    """'원문 = 번역' 줄들을 dict로. 형식이 다른 줄(설명문)은 무시."""
+    out = {}
+    for line in (text or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip() and v.strip():
+                out[k.strip()] = v.strip()
+    return out
+
+
+def merge_glossary(user_text: str, auto: dict[str, str]) -> str:
+    """사용자 용어집 + 자동 수집 용어. 사용자가 적은 항목이 우선."""
+    user = parse_glossary(user_text)
+    extra = [f"{k} = {v}" for k, v in auto.items() if k not in user]
+    parts = [user_text.strip()] if user_text and user_text.strip() else []
+    if extra:
+        parts.append("\n".join(extra))
+    return "\n".join(parts)
+
+
+def build_context(regions: list[Region], max_lines: int = 15) -> str:
+    """앞 페이지 대사를 '원문 → 번역' 줄로"""
+    lines = [
+        f"{r.original.replace(chr(10), ' ')} → {r.translation.replace(chr(10), ' ')}"
+        for r in regions
+        if r.kind != "sfx" and r.translation.strip()
+    ]
+    return "\n".join(lines[-max_lines:])
+
+
+# ---------------------------------------------------------------------------
+# 웹툰(세로로 긴 이미지) 분할
+# ---------------------------------------------------------------------------
+
+
+def split_tall_image(img: Image.Image, max_ratio: float = 2.0) -> list[tuple[int, int]]:
+    """세로로 긴 이미지를 빈 여백(가로줄이 균일한 구간)에서 잘라 [(y_start, y_end), ...] 반환."""
+    W, H = img.size
+    chunk = int(W * max_ratio)
+    if H <= chunk * 1.25:
+        return [(0, H)]
+
+    gray = np.asarray(img.convert("L"), dtype=np.float32)
+    row_std = gray.std(axis=1)
+    win = 15  # 최소 15줄 이상 연속으로 비어 있는 곳을 선호
+    padded = np.pad(row_std, (win // 2, win // 2), mode="edge")
+    blank_score = np.lib.stride_tricks.sliding_window_view(padded, win).max(axis=1)
+
+    cuts = [0]
+    pos = 0
+    while H - pos > chunk * 1.25:
+        target = pos + chunk
+        lo = pos + int(chunk * 0.6)
+        hi = min(H - 1, pos + int(chunk * 1.3))
+        idx = np.arange(lo, hi)
+        cost = blank_score[lo:hi] + 8.0 * np.abs(idx - target) / chunk
+        cut = int(lo + np.argmin(cost))
+        cuts.append(cut)
+        pos = cut
+    cuts.append(H)
+    return list(zip(cuts[:-1], cuts[1:]))
+
+
+# ---------------------------------------------------------------------------
+# 2) 원문 지우기
+# ---------------------------------------------------------------------------
+
+
+def _region_text_mask(gray: np.ndarray, r: Region, thr: int = 60) -> tuple[np.ndarray, tuple, float, int]:
+    """박스 주변 crop에서 글자 픽셀만 골라낸 마스크를 만든다.
+
+    반환: (crop 크기 마스크, crop 좌표, 배경 밝기, 글자 크기 추정)
+    말풍선 테두리처럼 crop 가장자리에 닿는 큰 덩어리는 글자가 아니라고 보고 제외한다.
+    """
+    H, W = gray.shape
+    pad = max(6, int(0.06 * min(r.w, r.h)))
+    x1, y1 = max(0, min(W, r.x1 - pad)), max(0, min(H, r.y1 - pad))
+    x2, y2 = max(0, min(W, r.x2 + pad)), max(0, min(H, r.y2 + pad))
+    if x2 <= x1 or y2 <= y1:
+        return np.zeros((0, 0), np.uint8), (x1, y1, x2, y2), 255.0, 0
+    crop = gray[y1:y2, x1:x2]
+    h, w = crop.shape
+
+    # 배경 밝기 = crop에서 가장 흔한 밝기 (말풍선 흰색이 대부분이므로)
+    hist = np.bincount((crop // 8).ravel(), minlength=32)
+    bg = float(hist.argmax() * 8 + 4)
+
+    diff = (np.abs(crop.astype(np.int16) - bg) > thr).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(diff, connectivity=8)
+    if n <= 1:
+        return np.zeros_like(diff), (x1, y1, x2, y2), bg, 0
+
+    xs, ys, cws, chs, areas = stats[1:, 0], stats[1:, 1], stats[1:, 2], stats[1:, 3], stats[1:, 4]
+    sizes = np.maximum(cws, chs)
+    touches = (xs == 0) | (ys == 0) | (xs + cws >= w) | (ys + chs >= h)
+
+    # 스크린톤/망점 배경: 아주 작은 점이 잔뜩 있으면 큰 덩어리(글자)만 글자로 인정
+    textured = int((areas <= 16).sum()) > 40
+    noise = (sizes < max(6, 0.15 * min(r.w, r.h))) if textured else np.zeros_like(touches)
+
+    interior = sizes[~touches & ~noise & (areas > 3)]
+    # 글자 크기 추정: 박스가 빡빡하면 글자도 가장자리에 닿으므로, 긴 선(말풍선 테두리)만 빼고 모두 사용
+    # 세로쓰기에서 위아래 글자가 붙어 한 덩어리가 되면 길쭉해지므로, 길쭉한 덩어리는 짧은 변을 글자 크기로 봄
+    elong = np.maximum(cws, chs) > 1.4 * np.maximum(1, np.minimum(cws, chs))
+    gsz = np.where(elong, np.minimum(cws, chs), sizes)
+    cand = gsz[~noise & (areas > 3) & (sizes < 0.7 * max(w, h))]
+    glyph = int(np.percentile(cand, 90)) if len(cand) else (int(np.percentile(interior, 90)) if len(interior) else 0)
+
+    # 가장자리에 닿더라도 글자 크기 정도의 작은 덩어리는 (박스가 글자를 살짝 자른 경우) 유지
+    limit = glyph * 2.5 if glyph else 0
+    drop = (touches & (sizes > limit)) | noise
+    keep_labels = np.concatenate([[False], ~drop])
+    mask = keep_labels[labels].astype(np.uint8) * 255
+
+    # 안티앨리어싱 테두리까지 지우도록 팽창. 효과음은 흰 외곽선까지 덮도록 더 크게
+    it = 2 + (glyph // 15 if r.kind in ("sfx", "sign") or textured else 0)
+    mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=it)
+    return mask, (x1, y1, x2, y2), bg, glyph
+
+
+WARN_TEXT = {
+    "box_too_big": "감지 박스가 비정상적으로 커서 원문을 지우지 않았어요. 박스 편집(B)으로 크기를 맞춰 주세요.",
+    "erase_too_wide": "지울 범위가 그림까지 넓게 잡혀서 건너뛰었어요. 박스를 글자에 맞게 줄여 주세요.",
+    "art_text": "그림 위 글자로 보여서 원문을 지우지 않았어요. 로컬 감지 모델을 받으면 글자만 정확히 지워요 (또는 종류를 '효과음'으로 바꾸면 지움).",
+}
+
+
+def flag_suspicious(regions: list[Region], W: int, H: int) -> None:
+    """글자 박스로 보기엔 너무 큰 박스(여러 말풍선을 합쳐 잡은 경우 등)에 경고 표시"""
+    for r in regions:
+        if r.w * r.h > 0.12 * W * H or r.h > 0.55 * H or r.w > 0.75 * W:
+            r.warn = "box_too_big"
+
+
+def clean_text(
+    img_bgr: np.ndarray,
+    regions: list[Region],
+    text_mask: Optional[np.ndarray] = None,
+    use_lama: bool = False,
+) -> np.ndarray:
+    """모든 영역의 원문을 지운 이미지를 반환. 각 Region의 glyph_size도 채운다.
+
+    text_mask: 로컬 감지 모델이 만든 글자 픽셀 마스크(있으면 더 정확하게 지움)
+    use_lama : 그림 위 글자를 LaMa로 복원 (모델 없으면 OpenCV로 대체)
+    """
+    out = img_bgr.copy()
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    inpaint_mask = np.zeros(gray.shape, np.uint8)
+
+    H, W = gray.shape
+    for r in regions:
+        m, (x1, y1, x2, y2), bg, glyph = _region_text_mask(gray, r)
+        r.glyph_size = glyph
+        if r.warn in ("erase_too_wide", "art_text"):
+            r.warn = ""  # 매번 다시 판단
+        if r.warn == "box_too_big":
+            continue  # 박스가 이상하면 그림을 지우지 않고 원본 유지
+        tm = None
+        if text_mask is not None and text_mask.shape == gray.shape:
+            # 감지 모델 마스크는 박스(+약간 여유) 안쪽만 사용
+            tm = np.zeros_like(m)
+            p = 4
+            bx1, by1 = max(x1, r.x1 - p) - x1, max(y1, r.y1 - p) - y1
+            bx2, by2 = min(x2, r.x2 + p) - x1, min(y2, r.y2 + p) - y1
+            if by2 > by1 and bx2 > bx1:
+                tm[by1:by2, bx1:bx2] = text_mask[y1 + by1 : y1 + by2, x1 + bx1 : x1 + bx2]
+            if tm.any():
+                tm = cv2.dilate(tm, np.ones((3, 3), np.uint8), iterations=2)
+                m = cv2.bitwise_or(m, tm)
+        if not m.any():
+            continue
+        crop = out[y1:y2, x1:x2]
+        non_text = crop[m == 0]
+        nt_gray = gray[y1:y2, x1:x2][m == 0]
+        # 말풍선 배경 = 균일하고, 밝거나(흰 말풍선) 아주 어두움(검은 말풍선). 중간 톤 그림은 말풍선으로 보지 않음
+        flat = (
+            len(non_text) > 0
+            and float(non_text.std(axis=0).max()) < 14
+            and (float(np.median(nt_gray)) > 205 or float(np.median(nt_gray)) < 40)
+        )
+        if flat:
+            # 말풍선처럼 배경이 균일하면 배경색으로 바로 채움 (가장 깔끔)
+            color = np.median(non_text, axis=0).astype(np.uint8)
+            crop[m > 0] = color
+            continue
+
+        # 그림 위 글자(효과음 등): 그림을 글자로 착각해 넓게 지우는 사고 방지
+        if tm is not None:
+            m = tm  # 감지 모델이 글자라고 한 픽셀만 지움
+            if not m.any():
+                continue
+        elif r.kind in ("bubble", "narration"):
+            # 대사인데 배경이 그림 → 감지 모델 없이 글자만 골라내기 어려움. 그림 훼손 대신 원본 유지
+            r.warn = "art_text"
+            continue
+        else:
+            n_px = int((m > 0).sum())
+            limit = 0.55  # 효과음은 굵은 글자+외곽선이라 비율이 큼
+            if n_px > limit * m.size or n_px > 0.03 * H * W:
+                r.warn = "erase_too_wide"
+                continue
+        inpaint_mask[y1:y2, x1:x2] |= m
+
+    if inpaint_mask.any():
+        done = False
+        if use_lama:
+            try:
+                import models
+
+                if models.is_available("lama"):
+                    out = models.lama_inpaint(out, inpaint_mask)
+                    done = True
+            except Exception as e:
+                print(f"LaMa 실패, OpenCV로 대체: {e}")
+        if not done:
+            out = cv2.inpaint(out, inpaint_mask, 5, cv2.INPAINT_TELEA)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 3) 한글 식자
+# ---------------------------------------------------------------------------
+
+
+def find_korean_font(user_font: Optional[str] = None) -> str:
+    """사용할 한글 폰트 경로. 우선순위: 직접 지정 > MANGA_FONT 환경변수 > ./fonts 폴더 > OS 기본 폰트"""
+    cands: list[str] = []
+    if user_font:
+        cands.append(user_font)
+    if os.environ.get("MANGA_FONT"):
+        cands.append(os.environ["MANGA_FONT"])
+    import sys
+
+    font_dirs = [Path(__file__).parent / "fonts"]
+    if getattr(sys, "frozen", False):  # exe로 실행 중이면 exe 옆 fonts 폴더도 확인
+        font_dirs.insert(0, Path(sys.executable).parent / "fonts")
+    for font_dir in font_dirs:
+        if font_dir.is_dir():
+            cands += sorted(str(p) for p in font_dir.iterdir() if p.suffix.lower() in (".ttf", ".otf", ".ttc"))
+    sysname = platform.system()
+    if sysname == "Windows":
+        cands += [r"C:\Windows\Fonts\malgunbd.ttf", r"C:\Windows\Fonts\malgun.ttf"]
+    elif sysname == "Darwin":
+        cands += ["/System/Library/Fonts/AppleSDGothicNeo.ttc", "/Library/Fonts/AppleGothic.ttf"]
+    cands += [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    ]
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    raise FileNotFoundError("한글 폰트를 찾지 못했습니다. fonts 폴더에 .ttf/.otf 파일을 넣거나 --font 로 지정하세요.")
+
+
+_font_local = threading.local()  # 폰트 객체는 스레드마다 따로 (동시 번역 시 안전)
+
+
+def _font(path: str, size: int) -> ImageFont.FreeTypeFont:
+    cache = getattr(_font_local, "cache", None)
+    if cache is None:
+        cache = _font_local.cache = {}
+    key = (path, size)
+    if key not in cache:
+        cache[key] = ImageFont.truetype(path, size)
+    return cache[key]
+
+
+_NO_LINE_START = set("?!.,…~)」』】―-—♡♥")
+
+
+def _wrap(text: str, font: ImageFont.FreeTypeFont, max_w: int, allow_break: bool = True) -> Optional[list[str]]:
+    """어절 단위로 줄바꿈. 번역문의 \\n 은 그대로 존중.
+    allow_break=False 이면 어절이 한 줄에 안 들어갈 때 None 반환(→ 더 작은 글씨로 재시도)."""
+    lines: list[str] = []
+    for para in text.split("\n"):
+        words = para.split()
+        cur = ""
+        for word in words:
+            trial = word if not cur else cur + " " + word
+            if font.getlength(trial) <= max_w:
+                cur = trial
+                continue
+            if cur:
+                lines.append(cur)
+                cur = ""
+            if font.getlength(word) <= max_w:
+                cur = word
+            elif not allow_break:
+                return None
+            else:
+                for ch in word:
+                    if font.getlength(cur + ch) <= max_w or not cur or ch in _NO_LINE_START:
+                        cur += ch
+                    else:
+                        lines.append(cur)
+                        cur = ch
+        if cur:
+            lines.append(cur)
+    return lines or [""]
+
+
+def _fit(text: str, font_path: str, box_w: int, box_h: int, max_size: int, min_size: int = 10):
+    """박스에 들어가는 가장 큰 글자 크기와 줄 목록을 이진 탐색으로 찾는다.
+    먼저 어절을 쪼개지 않는 배치를 찾고, 없을 때만 글자 단위 줄바꿈을 허용한다."""
+    best = None
+    for allow_break in (False, True):
+        lo, hi = min_size, max(min_size, max_size)
+        while lo <= hi:
+            size = (lo + hi) // 2
+            f = _font(font_path, size)
+            lines = _wrap(text, f, box_w, allow_break)
+            ok = False
+            if lines is not None:
+                total_h = int(size * 1.18) * len(lines)
+                ok = total_h <= box_h and max(f.getlength(l) for l in lines) <= box_w * 1.04
+            if ok:
+                best = (size, lines)
+                lo = size + 1
+            else:
+                hi = size - 1
+        if best:
+            break
+    if best is None:  # 최소 크기로도 안 들어가면 그냥 최소 크기로 그림
+        f = _font(font_path, min_size)
+        best = (min_size, _wrap(text, f, box_w, True))
+    return best
+
+
+def _bubble_area(clean_gray: np.ndarray, r: Region) -> tuple[int, int, int, int]:
+    """지워진 말풍선의 내부를 플러드필로 찾아 글을 넣을 사각형을 넓힌다.
+
+    일본어 세로쓰기 박스는 가늘고 길어서 한국어 가로쓰기에 비좁기 때문.
+    """
+    H, W = clean_gray.shape
+    cx = min(max(0, (r.x1 + r.x2) // 2), W - 1)
+    cy = min(max(0, (r.y1 + r.y2) // 2), H - 1)
+    seed_val = int(clean_gray[cy, cx])
+    if r.kind not in ("bubble", "narration") or seed_val < 150:
+        return r.x1, r.y1, r.x2, r.y2
+
+    ff_mask = np.zeros((H + 2, W + 2), np.uint8)
+    flags = 8 | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (255 << 8)
+    cv2.floodFill(clean_gray.copy(), ff_mask, (cx, cy), 0, loDiff=25, upDiff=25, flags=flags)
+    filled = ff_mask[1:-1, 1:-1]
+    ys, xs = np.nonzero(filled)
+    if len(xs) == 0:
+        return r.x1, r.y1, r.x2, r.y2
+
+    bx1, bx2, by1, by2 = xs.min(), xs.max(), ys.min(), ys.max()
+    area = (bx2 - bx1) * (by2 - by1)
+    # 말풍선이 열려 있어 배경까지 새어 나간 경우 → 원래 박스 사용
+    if area > 8 * max(1, r.w * r.h) or bx1 <= 0 or by1 <= 0 or bx2 >= W - 1 or by2 >= H - 1:
+        return r.x1, r.y1, r.x2, r.y2
+
+    # 타원 말풍선의 내접 사각형 ≈ 각 변에서 약 15% 안쪽
+    shrink = 0.15 if r.kind == "bubble" else 0.06
+    sx, sy = int((bx2 - bx1) * shrink), int((by2 - by1) * shrink)
+    ax1, ay1, ax2, ay2 = bx1 + sx, by1 + sy, bx2 - sx, by2 - sy
+    return min(ax1, r.x1), min(ay1, r.y1), max(ax2, r.x2), max(ay2, r.y2)
+
+
+# ---- 말풍선 모양에 맞춘 식자 -------------------------------------------------
+
+
+def _bubble_lobe(clean_gray: np.ndarray, r: Region, others: Optional[list] = None):
+    """글이 들어갈 말풍선 내부를 '모양 그대로' 마스크로 구한다.
+
+    - 플러드필로 말풍선 내부를 찾고
+    - 거리 변환 + 열림 연산으로 좁은 목(붙은 말풍선의 연결부, 테두리 틈으로 새어 나간 배경)을 끊어
+      원래 글이 있던 덩어리(lobe)만 남긴다.
+    반환: (lobe 마스크 uint8, 창 x오프셋, 창 y오프셋, 내부 반지름 dmax) 또는 None
+    """
+    if r.kind not in ("bubble", "narration"):
+        return None
+    H, W = clean_gray.shape
+    m = int(max(r.w, r.h) * 1.5) + 20
+    wx1, wy1, wx2, wy2 = max(0, r.x1 - m), max(0, r.y1 - m), min(W, r.x2 + m), min(H, r.y2 + m)
+    win = clean_gray[wy1:wy2, wx1:wx2]
+    bx1, by1, bx2, by2 = r.x1 - wx1, r.y1 - wy1, r.x2 - wx1, r.y2 - wy1
+    box = win[by1:by2, bx1:bx2]
+    if box.size == 0:
+        return None
+
+    # 시드: 박스 안에서 배경색(가장 흔한 밝기)과 같은 픽셀 중 중심에 가장 가까운 것
+    bg = float(np.median(box))
+    ys, xs = np.nonzero(np.abs(box.astype(np.int16) - bg) < 20)
+    if len(xs) == 0:
+        return None
+    c_y, c_x = (by2 - by1) / 2, (bx2 - bx1) / 2
+    i = int(np.argmin((ys - c_y) ** 2 + (xs - c_x) ** 2))
+    seed = (int(bx1 + xs[i]), int(by1 + ys[i]))
+
+    h, w = win.shape
+    ff = np.zeros((h + 2, w + 2), np.uint8)
+    flags = 8 | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (255 << 8)
+    cv2.floodFill(win.copy(), ff, seed, 0, loDiff=15, upDiff=15, flags=flags)
+    mask = (ff[1:-1, 1:-1] > 0).astype(np.uint8)
+    # 안쪽에 남은 작은 점(덜 지워진 글자 조각 등)만 메우기. 테두리 선은 건드리지 않음
+    hn, hlab, hst, _ = cv2.connectedComponentsWithStats(1 - mask, connectivity=4)
+    small = np.zeros(hn, bool)
+    for j in range(1, hn):
+        x, y, ww, hh, a = hst[j]
+        if a < 0.01 * mask.sum() + 30 and x > 0 and y > 0 and x + ww < w and y + hh < h:
+            small[j] = True
+    mask[small[hlab]] = 1
+
+    # 같은 말풍선(이어진 흰 영역) 안에 다른 대사가 있으면 공간을 나눠 가짐 (가까운 쪽 차지)
+    if others:
+        own = np.ones((h, w), np.uint8)
+        own[by1:by2, bx1:bx2] = 0
+        oth = np.ones((h, w), np.uint8)
+        shared = False
+        for ox1, oy1, ox2, oy2 in others:
+            cx_, cy_ = (ox1 + ox2) // 2 - wx1, (oy1 + oy2) // 2 - wy1
+            if 0 <= cx_ < w and 0 <= cy_ < h and mask[cy_, cx_]:
+                oth[max(0, oy1 - wy1) : max(0, oy2 - wy1), max(0, ox1 - wx1) : max(0, ox2 - wx1)] = 0
+                shared = True
+        if shared:
+            d_own = cv2.distanceTransform(own, cv2.DIST_L2, 3)
+            d_oth = cv2.distanceTransform(oth, cv2.DIST_L2, 3)
+            mask &= (d_own <= d_oth).astype(np.uint8)
+
+    dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    dmax = float(dist[by1:by2, bx1:bx2].max())
+    if dmax < 4:
+        return None
+    T = 0.45 * dmax
+    n, lab = cv2.connectedComponents((dist > T).astype(np.uint8))
+    counts = np.bincount(lab[by1:by2, bx1:bx2].ravel(), minlength=n)
+    counts[0] = 0
+    k = int(np.argmax(counts))
+    if counts[k] == 0:
+        return None
+    rad = int(T) + 2
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rad + 1, 2 * rad + 1))
+    lobe = cv2.dilate((lab == k).astype(np.uint8), kernel) & mask
+
+    # 창 가장자리까지 퍼졌다 = 말풍선이 아니라 넓은 배경 → 원래 박스 주변으로 제한
+    if lobe[0].any() or lobe[-1].any() or lobe[:, 0].any() or lobe[:, -1].any():
+        ex, ey = int(r.w * 0.3), int(r.h * 0.3)
+        lim = np.zeros_like(lobe)
+        lim[max(0, by1 - ey) : by2 + ey, max(0, bx1 - ex) : bx2 + ex] = 1
+        lobe &= lim
+    if lobe[by1:by2, bx1:bx2].mean() < 0.5:  # 글 박스와 안 맞으면 포기
+        return None
+    return lobe, wx1, wy1, dmax
+
+
+def _span(inner: np.ndarray, top: float, lh: int, cx: float):
+    """inner 마스크에서 [top, top+lh) 줄 높이 전체가 비어 있는 가로 구간 (중심x, 폭)"""
+    y0, y1 = int(np.floor(top)), int(np.ceil(top + lh))
+    if y0 < 0 or y1 > inner.shape[0] or y1 <= y0:
+        return None
+    cols = inner[y0:y1].all(axis=0)
+    if not cols.any():
+        return None
+    d = np.diff(np.concatenate([[0], cols.astype(np.int8), [0]]))
+    starts, ends = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
+    for s0, e0 in zip(starts, ends):
+        if s0 <= cx < e0:
+            return (s0 + e0) / 2, int(e0 - s0)
+    j = int(np.argmax(ends - starts))
+    return (starts[j] + ends[j]) / 2, int(ends[j] - starts[j])
+
+
+def _wrap_var(text: str, font, widths: list[int], allow_break: bool) -> Optional[list[str]]:
+    """줄마다 폭이 다른 줄바꿈 (타원이면 가운데 줄이 길게)"""
+    lines: list[str] = []
+
+    def width() -> int:
+        return widths[len(lines)] if len(lines) < len(widths) else 0
+
+    for para in text.split("\n"):
+        cur = ""
+        for word in para.split():
+            trial = word if not cur else cur + " " + word
+            if width() > 0 and font.getlength(trial) <= width():
+                cur = trial
+                continue
+            if cur:
+                lines.append(cur)
+                cur = ""
+            if width() <= 0:
+                return None
+            if font.getlength(word) <= width():
+                cur = word
+            elif not allow_break:
+                return None
+            else:
+                for ch in word:
+                    if width() <= 0:
+                        return None
+                    if font.getlength(cur + ch) <= width() or not cur or ch in _NO_LINE_START:
+                        cur += ch
+                    else:
+                        lines.append(cur)
+                        cur = ch
+        if cur:
+            lines.append(cur)
+    if not lines or len(lines) > len(widths):
+        return None
+    if any(font.getlength(l) > widths[i] * 1.04 for i, l in enumerate(lines)):
+        return None
+    return lines
+
+
+def _layout_shape(text, font, inner, cx, cy, lh, allow_break):
+    max_n = max(1, inner.shape[0] // lh)
+    for n in range(1, max_n + 1):
+        top = cy - n * lh / 2
+        spans = [_span(inner, top + i * lh, lh, cx) for i in range(n)]
+        if any(sp is None for sp in spans):
+            continue
+        lines = _wrap_var(text, font, [sp[1] for sp in spans], allow_break)
+        if lines is None:
+            continue
+        if len(lines) < n:  # 줄이 덜 필요하면 다시 가운데 정렬
+            m = len(lines)
+            top2 = cy - m * lh / 2
+            sp2 = [_span(inner, top2 + i * lh, lh, cx) for i in range(m)]
+            if all(sp is not None and font.getlength(l) <= sp[1] * 1.04 for sp, l in zip(sp2, lines)):
+                top, spans = top2, sp2
+        return [(l, spans[i][0], top + i * lh + lh / 2) for i, l in enumerate(lines)]
+    return None
+
+
+def _fit_shape(text: str, font_path: str, inner: np.ndarray, max_size: int, min_size: int = 10):
+    ys, xs = np.nonzero(inner)
+    if len(xs) == 0:
+        return None
+    cx, cy = float(xs.mean()), float(ys.mean())
+    for allow_break in (False, True):
+        best = None
+        lo, hi = min_size, max(min_size, max_size)
+        while lo <= hi:
+            size = (lo + hi) // 2
+            f = _font(font_path, size)
+            placed = _layout_shape(text, f, inner, cx, cy, int(size * 1.18), allow_break)
+            if placed:
+                best = (size, placed)
+                lo = size + 1
+            else:
+                hi = size - 1
+        if best:
+            return best
+    return None
+
+
+def typeset(clean_bgr: np.ndarray, regions: list[Region], font_path: str) -> Image.Image:
+    clean_gray = cv2.cvtColor(clean_bgr, cv2.COLOR_BGR2GRAY)
+    pil = Image.fromarray(cv2.cvtColor(clean_bgr, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil)
+    W = pil.width
+
+    for r in regions:
+        if r.warn:
+            continue  # 원문을 지우지 않은 경고 항목(box_too_big/art_text/erase_too_wide)은 원본 그대로 유지
+        if not r.translation.strip():
+            continue  # 번역문이 비어 있으면 원문만 지우고 아무것도 쓰지 않음
+        x1, y1, x2, y2 = _bubble_area(clean_gray, r)
+        if r.kind == "sfx":  # 효과음은 원문보다 살짝 넓게 써도 자연스러움
+            ex, ey = int(r.w * 0.15), int(r.h * 0.15)
+            x1, y1 = max(0, x1 - ex), max(0, y1 - ey)
+            x2, y2 = min(W, x2 + ex), min(clean_gray.shape[0], y2 + ey)
+        pad = 2
+        bw, bh = max(8, x2 - x1 - 2 * pad), max(8, y2 - y1 - 2 * pad)
+
+        mult = 1.25 if r.kind == "bubble" else 1.0
+        cap = r.glyph_size * mult if r.glyph_size else W / 22
+        cap = int(min(cap, W / 14))
+        if r.kind == "sfx":
+            cap = int(min(bh, W / 8))
+
+        # 1순위: 말풍선 실제 모양에 맞춰 줄마다 폭을 다르게 배치
+        others = [(o.x1, o.y1, o.x2, o.y2) for o in regions if o is not r]
+        lobe = _bubble_lobe(clean_gray, r, others)
+        if lobe is not None:
+            lmask, ox, oy, dmax = lobe
+            margin = max(2, int(0.12 * dmax))
+            inner = cv2.erode(lmask, np.ones((2 * margin + 1, 2 * margin + 1), np.uint8))
+            shaped = _fit_shape(r.translation, font_path, inner, max_size=max(cap, 12))
+            if shaped:
+                size, placed = shaped
+                f = _font(font_path, size)
+                region = clean_gray[oy : oy + lmask.shape[0], ox : ox + lmask.shape[1]][lmask > 0]
+                bg = float(np.median(region)) if region.size else 255
+                fill, stroke = ((255, 255, 255), (0, 0, 0)) if bg < 110 else ((0, 0, 0), (255, 255, 255))
+                stroke_w = max(1, size // 12) if bg >= 200 else max(2, size // 7)
+                for line, lx, ly in placed:
+                    draw.text((ox + lx, oy + ly), line, font=f, fill=fill, anchor="mm",
+                              stroke_width=stroke_w, stroke_fill=stroke)
+                continue
+
+        # 2순위(그림 위 글자·모양 인식 실패): 사각형 안에 배치
+        cap = int(min(cap, bh))
+        size, lines = _fit(r.translation, font_path, bw, bh, max_size=max(cap, 12))
+        f = _font(font_path, size)
+
+        # 배경이 어두우면 흰 글씨 + 검은 테두리, 밝으면 검은 글씨 + 흰 테두리
+        bg = float(np.median(clean_gray[y1:y2, x1:x2])) if (y2 > y1 and x2 > x1) else 255
+        fill, stroke = ((255, 255, 255), (0, 0, 0)) if bg < 110 else ((0, 0, 0), (255, 255, 255))
+        stroke_w = max(2, size // 7) if r.kind in ("sfx", "sign") or bg < 200 else max(1, size // 12)
+
+        line_h = int(size * 1.18)
+        total_h = line_h * len(lines)
+        cy = y1 + pad + (bh - total_h) / 2
+        cx = (x1 + x2) / 2
+        for i, line in enumerate(lines):
+            draw.text(
+                (cx, cy + i * line_h + line_h / 2),
+                line,
+                font=f,
+                fill=fill,
+                anchor="mm",
+                stroke_width=stroke_w,
+                stroke_fill=stroke,
+            )
+    return pil
+
+
+# ---------------------------------------------------------------------------
+# 전체 파이프라인
+# ---------------------------------------------------------------------------
+
+
+def render(
+    image: Image.Image,
+    regions: list[Region],
+    font_path: Optional[str] = None,
+    text_mask: Optional[np.ndarray] = None,
+    use_lama: bool = False,
+    cache: Optional[dict] = None,
+) -> Image.Image:
+    """원본 이미지 + Region 목록 → 번역 완료 이미지. (번역만 고쳐서 다시 그릴 때도 이것만 호출)
+
+    cache: 같은 dict를 계속 넘기면, 박스 위치/종류가 그대로일 때 지우기 단계를 건너뛴다
+           (번역문만 고칠 때 LaMa를 다시 돌리지 않음)"""
+    font_path = find_korean_font(font_path)
+    key = (
+        tuple((r.x1, r.y1, r.x2, r.y2, r.kind, r.warn == "box_too_big") for r in regions),
+        bool(use_lama),
+        text_mask.shape if text_mask is not None else None,
+    )
+    if cache is not None and cache.get("key") == key:
+        cleaned = cache["clean"]
+        for r, g, w in zip(regions, cache["glyphs"], cache.get("warns", [r.warn for r in regions])):
+            r.glyph_size = g
+            r.warn = w
+    else:
+        bgr = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+        cleaned = clean_text(bgr, regions, text_mask, use_lama)
+        if cache is not None:
+            cache.update(
+                key=key,
+                clean=cleaned,
+                glyphs=[r.glyph_size for r in regions],
+                warns=[r.warn for r in regions],
+            )
+    return typeset(cleaned, regions, font_path)
+
+
+def translate_image(
+    image: Image.Image,
+    api_key: Optional[str] = None,
+    model: str = DEFAULT_MODEL,
+    glossary: str = "",
+    include_sfx: bool = False,
+    font_path: Optional[str] = None,
+    log: Callable[[str], None] = print,
+    mode: str = "auto",
+    context: str = "",
+    names_out: Optional[list] = None,
+    detector: str = "gemini",
+    use_lama: bool = False,
+    mask_out: Optional[list] = None,
+    render_cache: Optional[dict] = None,
+    local_mask: bool = True,
+    stop_event: Optional[threading.Event] = None,
+) -> tuple[Image.Image, list[Region]]:
+    """mode: "auto" = 페이지 전송, 차단되면 텍스트만 / "page" = 페이지만 / "text" = 텍스트만
+    detector: "gemini" = Gemini가 위치까지 찾음 / "local" = 로컬 감지 모델로 위치를 찾고 Gemini는 번역만
+    context: 앞 페이지 대사(build_context 결과). names_out: 수집된 (원문, 번역) 고유명사가 추가됨
+    mask_out: detector="local"이면 글자 픽셀 마스크가 추가됨 (다시 그릴 때 재사용)"""
+    image = image.convert("RGB")
+    spans = split_tall_image(image)
+    regions: list[Region] = []
+    use_mask = detector == "local"
+    if detector == "gemini" and local_mask:
+        try:
+            import models
+
+            use_mask = models.is_available("detector")  # 받아둔 감지 모델이 있으면 지우기에만 활용
+        except Exception:
+            use_mask = False
+    full_mask = np.zeros((image.height, image.width), np.uint8) if use_mask else None
+    for i, (ys, ye) in enumerate(spans):
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("작업이 중지되었습니다.")
+        if len(spans) > 1:
+            log(f"  조각 {i + 1}/{len(spans)} 번역 중…")
+        part = image.crop((0, ys, image.width, ye))
+        # 웹툰 조각끼리도 문맥 이어주기
+        ctx = context if i == 0 else build_context(regions)
+
+        if detector == "local":
+            import models
+
+            log("  로컬 모델로 글자 위치 찾는 중…")
+            boxes, m = models.detect_text(part)
+            full_mask[ys:ye] = m
+            boxes = _reading_order(boxes, part.height)
+            page_fn = lambda: translate_boxes_with_page(
+                part, boxes, api_key, model, glossary, include_sfx, context=ctx, log=log, stop_event=stop_event
+            )
+            text_fn = lambda: translate_crops(
+                part, boxes, api_key, model, glossary, context=ctx, log=log, stop_event=stop_event
+            )
+        else:
+            if full_mask is not None:
+                import models
+
+                log("  로컬 모델로 글자 픽셀 찾는 중(지우기용)…")
+                full_mask[ys:ye] = models.detect_text(part)[1]
+            page_fn = lambda: detect_and_translate(
+                part, api_key, model, glossary, include_sfx, context=ctx, log=log, stop_event=stop_event
+            )
+            text_fn = lambda: translate_text_only(
+                part, api_key, model, glossary, ctx, log=log, stop_event=stop_event
+            )
+
+        if mode == "text":
+            found, names = text_fn()
+        else:
+            try:
+                found, names = page_fn()
+            except ContentBlocked as e:
+                if mode == "page":
+                    raise RuntimeError(f"안전 필터에 막혔습니다: {e}. '텍스트만' 모드로 다시 시도해 보세요.")
+                log(f"  페이지가 차단됨({e}) → 글자 부분만 잘라서 다시 시도")
+                try:
+                    found, names = text_fn()
+                except ContentBlocked as e2:
+                    raise RuntimeError(f"텍스트만 보내도 차단됨: {e2}")
+        if names_out is not None:
+            names_out.extend(names)
+        flag_suspicious(found, part.width, part.height)  # 조각 기준으로 판단
+        for r in found:
+            r.y1 += ys
+            r.y2 += ys
+            regions.append(r)
+    log(f"  텍스트 {len(regions)}개 감지")
+    if mask_out is not None and full_mask is not None:
+        mask_out.append(full_mask)
+    return render(image, regions, font_path, full_mask, use_lama, render_cache), regions
+
+
+def draw_debug(image: Image.Image, regions: list[Region]) -> Image.Image:
+    """감지된 박스를 표시한 확인용 이미지"""
+    dbg = image.convert("RGB").copy()
+    d = ImageDraw.Draw(dbg)
+    for i, r in enumerate(regions):
+        d.rectangle((r.x1, r.y1, r.x2, r.y2), outline=(255, 0, 0), width=3)
+        d.text((r.x1 + 3, r.y1 + 2), str(i + 1), fill=(255, 0, 0))
+    return dbg
+
+
+def unique_stem(name: str, used: set[str]) -> str:
+    """출력 파일명 충돌을 피하는 고유 stem을 반환하고 used에 대소문자 무시로 기록한다."""
+    stem = Path(name).stem
+    cand = stem
+    n = 2
+    while cand.lower() in used:
+        cand = f"{stem}_{n}"
+        n += 1
+    used.add(cand.lower())
+    return cand
+
+
+def save_regions(path: str | Path, image_name: str, size: tuple[int, int], regions: list[Region]) -> None:
+    data = {"image": image_name, "width": size[0], "height": size[1], "regions": [r.to_dict() for r in regions]}
+    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_regions(path: str | Path) -> list[Region]:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return [Region.from_dict(d) for d in data["regions"]]

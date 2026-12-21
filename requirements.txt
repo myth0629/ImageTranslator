@@ -1,0 +1,9 @@
+google-genai>=1.0
+PySide6>=6.6
+opencv-python-headless>=4.8
+Pillow>=10.0
+numpy>=1.24
+pydantic>=2.0
+onnxruntime>=1.17
+# NVIDIA/AMD/Intel 그래픽카드로 로컬 모델을 돌리려면 onnxruntime 대신: pip install onnxruntime-directml
+# 웹 UI(app.py)도 쓰려면: pip install gradio
