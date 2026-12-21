@@ -325,6 +325,147 @@ class TestGUI(unittest.TestCase):
         finally:
             models.set_device(orig_dev)
 
+    def test_fit_height_width_page_zoom_and_persistence(self):
+        p = self._make_img("tall.png", (800, 1600))
+        self.win.resize(1280, 800)
+        self.win.show()
+        self.win.add_paths([str(p)])
+        self.qtapp.processEvents()
+        self.win.view.set_image(self.win.pages[0].image, keep_view=False)
+        self.qtapp.processEvents()
+
+        vw = max(16, self.win.view.viewport().width() - gui.ImageView.FIT_PADDING)
+        vh = max(16, self.win.view.viewport().height() - gui.ImageView.FIT_PADDING)
+
+        # Fit height (세로 맞춤)
+        self.win.view.fit_height()
+        self.assertEqual(self.win.view.fit_mode, "height")
+        self.assertTrue(self.win.btn_fit_height.isChecked())
+        self.assertFalse(self.win.btn_fit_width.isChecked())
+        self.assertAlmostEqual(self.win.view.current_zoom(), vh / 1600.0, delta=0.02)
+
+        # Fit width (폭 맞춤)
+        self.win.view.fit_width()
+        self.assertEqual(self.win.view.fit_mode, "width")
+        self.assertTrue(self.win.btn_fit_width.isChecked())
+        self.assertFalse(self.win.btn_fit_height.isChecked())
+        self.assertAlmostEqual(self.win.view.current_zoom(), vw / 800.0, delta=0.02)
+
+        # Fit page (화면 맞춤)
+        self.win.view.fit_page()
+        self.assertEqual(self.win.view.fit_mode, "page")
+        self.assertTrue(self.win.btn_fit_page.isChecked())
+        self.assertAlmostEqual(self.win.view.current_zoom(), min(vw / 800.0, vh / 1600.0), delta=0.02)
+
+        # Free zoom & 100% reset
+        self.win.view.zoom_reset()
+        self.assertEqual(self.win.view.fit_mode, "free")
+        self.assertAlmostEqual(self.win.view.current_zoom(), 1.0, delta=0.005)
+        self.assertEqual(self.win.btn_zoom_pct.text(), "100%")
+        self.assertFalse(self.win.btn_fit_height.isChecked())
+        self.win.view.zoom_by(1.5)
+        self.assertAlmostEqual(self.win.view.current_zoom(), 1.5, delta=0.01)
+
+        # Persistence across settings reload
+        self.win.view.fit_height()
+        self.win._save_settings()
+        self.win.view.fit_width()
+        self.win._load_settings()
+        self.assertEqual(self.win.view._last_fit_mode, "height")
+        self.assertTrue(self.win.btn_fit_height.isChecked())
+
+    def test_tall_webtoon_auto_fits_width_but_keeps_preference(self):
+        tall = Image.new("RGB", (800, 6000), "white")
+        normal = Image.new("RGB", (800, 1200), "white")
+        self.win.resize(1280, 800)
+        self.win.show()
+        self.qtapp.processEvents()
+        view = self.win.view
+        view.fit_height()
+        self.assertEqual(view._last_fit_mode, "height")
+        view.set_image(tall, keep_view=False)
+        self.qtapp.processEvents()
+        vw = max(16, view.viewport().width() - gui.ImageView.FIT_PADDING)
+        self.assertEqual(view.fit_mode, "width")  # 6% 로 줄이지 않고 폭 맞춤
+        self.assertAlmostEqual(view.current_zoom(), vw / 800.0, delta=0.02)
+        self.assertEqual(view._last_fit_mode, "height")  # 사용자가 고른 모드는 그대로
+        self.win.resize(1100, 800)  # 창 크기를 바꿔도 자동 폭 맞춤 유지
+        self.qtapp.processEvents()
+        self.assertEqual(view.fit_mode, "width")
+        vw = max(16, view.viewport().width() - gui.ImageView.FIT_PADDING)
+        self.assertAlmostEqual(view.current_zoom(), vw / 800.0, delta=0.02)
+        view.set_image(normal, keep_view=False)  # 일반 페이지는 다시 세로 맞춤
+        self.assertEqual(view.fit_mode, "height")
+        view.set_image(tall, keep_view=True)
+        view.fit_height()  # 직접 고르면 긴 이미지도 세로 맞춤 허용
+        self.assertEqual(view.fit_mode, "height")
+
+    def test_split_compare_theme_detail_editor_and_filters(self):
+        # Empty state initially
+        self.assertEqual(self.win.canvas_stack.currentIndex(), 0)
+        p1 = self._make_img("c1.png", (200, 300))
+        p2 = self._make_img("c2.png", (200, 300))
+        self.win.add_paths([str(p1), str(p2)])
+        self.assertEqual(self.win.canvas_stack.currentIndex(), 1)
+
+        pg = self.win.pages[0]
+        pg.regions = [
+            core.Region(10, 10, 80, 60, "orig1", "번역1", "bubble"),
+            core.Region(10, 80, 80, 130, "orig2", "번역2", "narration", warn="tiny_font"),
+        ]
+        pg.status = gui.Page.DONE
+        pg.result = Image.new("RGB", (200, 300), "white")
+        self.win._update_list_item(0)
+        self.win._update_buttons()
+        self.win.fill_table(select=0)
+
+        # Split compare overlay active on translated page, hidden in edit mode
+        self.win.btn_split.setChecked(True)
+        self.win.refresh_view(keep_view=True)
+        self.assertTrue(self.win.view.compare_mode)
+        self.assertTrue(self.win.view.compare_item.isVisible())
+        self.win.act_edit.setChecked(True)
+        self.win.toggle_edit_mode()
+        self.assertFalse(self.win.view.compare_item.isVisible())
+        self.win.act_edit.setChecked(False)
+        self.win.toggle_edit_mode()
+
+        # Detail editor syncs to region + table and pushes undo
+        self.win.table.selectRow(0)
+        self.assertEqual(self.win.ed_detail_trans.toPlainText(), "번역1")
+        self.win.ed_detail_trans.setPlainText("수정된 번역")
+        self.assertEqual(pg.regions[0].translation, "수정된 번역")
+        self.assertEqual(self.win.table.item(0, 3).text(), "수정된 번역")
+        self.win.table.setFocus()
+        self.win.undo()
+        self.assertEqual(pg.regions[0].translation, "번역1")
+
+        # Table search & warning filter
+        self.win.btn_table_warn_only.setChecked(True)
+        self.assertTrue(self.win.table.isRowHidden(0))
+        self.assertFalse(self.win.table.isRowHidden(1))
+        self.win.btn_table_warn_only.setChecked(False)
+        self.win.ed_table_search.setText("orig1")
+        self.assertFalse(self.win.table.isRowHidden(0))
+        self.assertTrue(self.win.table.isRowHidden(1))
+
+        # Page status filter
+        self.win._set_page_filter("done")
+        self.assertFalse(self.win.page_list.item(0).isHidden())
+        self.assertTrue(self.win.page_list.item(1).isHidden())
+        self.win._set_page_filter("all")
+        self.assertFalse(self.win.page_list.item(1).isHidden())
+
+        # Theme toggle persists
+        self.win.set_theme("light")
+        self.assertEqual(self.win._theme, "light")
+        self.win.toggle_theme()
+        self.assertEqual(self.win._theme, "dark")
+
+        # Reset returns to empty state
+        self.win._reset_pages()
+        self.assertEqual(self.win.canvas_stack.currentIndex(), 0)
+
 
 class TestCLI(unittest.TestCase):
     def test_missing_input_exits_nonzero(self):

@@ -1539,8 +1539,11 @@ def _bubble_lobe(clean_gray: np.ndarray, r: Region, others: Optional[list] = Non
     if counts[k] == 0:
         return None
     rad = int(T) + 2
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rad + 1, 2 * rad + 1))
-    lobe = cv2.dilate((lab == k).astype(np.uint8), kernel) & mask
+    # 반지름 rad 원판으로 팽창. 큰 타원 커널 dilate는 O(픽셀×커널)이라 느려서
+    # 거리 변환(O(픽셀))으로 같은 결과를 낸다 (경계 픽셀 0.2% 정도만 다름)
+    core_px = (lab == k).astype(np.uint8)
+    dist_core = cv2.distanceTransform(1 - core_px, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    lobe = (dist_core < rad + 0.3).astype(np.uint8) & mask
 
     # 창 가장자리까지 퍼졌다 = 말풍선이 아니라 열린 배경 → 안전하게 포기
     if lobe[0].any() or lobe[-1].any() or lobe[:, 0].any() or lobe[:, -1].any():
@@ -1570,12 +1573,24 @@ def _bubble_lobe(clean_gray: np.ndarray, r: Region, others: Optional[list] = Non
     return lobe, wx1, wy1, dmax
 
 
-def _span(inner: np.ndarray, top: float, lh: int, cx: float):
+def _down_runs(inner: np.ndarray) -> np.ndarray:
+    """각 칸에서 아래로 연속해서 차 있는 칸 수. _span이 줄마다 lh행을 다시 훑지 않게 미리 계산"""
+    h = inner.shape[0]
+    runs = np.zeros(inner.shape, np.int32)
+    filled = inner.astype(bool)
+    if h:
+        runs[h - 1] = filled[h - 1]
+        for y in range(h - 2, -1, -1):
+            runs[y] = (runs[y + 1] + 1) * filled[y]
+    return runs
+
+
+def _span(inner: np.ndarray, top: float, lh: int, cx: float, runs: Optional[np.ndarray] = None):
     """inner 마스크에서 [top, top+lh) 줄 높이 전체가 비어 있는 가로 구간 (중심x, 폭)"""
     y0, y1 = int(np.floor(top)), int(np.ceil(top + lh))
     if y0 < 0 or y1 > inner.shape[0] or y1 <= y0:
         return None
-    cols = inner[y0:y1].all(axis=0)
+    cols = runs[y0] >= (y1 - y0) if runs is not None else inner[y0:y1].all(axis=0)
     if not cols.any():
         return None
     d = np.diff(np.concatenate([[0], cols.astype(np.int8), [0]]))
@@ -1680,12 +1695,16 @@ def _wrap_var(
     return res
 
 
-def _layout_shape(text, font, inner, cx, cy, lh, allow_break, stroke_w: int = 0, scale_x: float = 1.0):
+def _layout_shape(
+    text, font, inner, cx, cy, lh, allow_break, stroke_w: int = 0, scale_x: float = 1.0, runs=None
+):
+    if runs is None:
+        runs = _down_runs(inner)
     max_n = max(1, inner.shape[0] // lh)
     measure = _measurer(font)  # 줄 수(n)를 바꿔 가며 시도해도 같은 문자열 폭은 한 번만 잰다
     for n in range(1, max_n + 1):
         top = cy - n * lh / 2
-        spans = [_span(inner, top + i * lh, lh, cx) for i in range(n)]
+        spans = [_span(inner, top + i * lh, lh, cx, runs) for i in range(n)]
         if any(sp is None for sp in spans):
             continue
         eff_widths = [max(1.0, (sp[1] - 2 * stroke_w) / scale_x) for sp in spans]
@@ -1695,7 +1714,7 @@ def _layout_shape(text, font, inner, cx, cy, lh, allow_break, stroke_w: int = 0,
         if len(lines) < n:  # 줄이 덜 필요하면 다시 가운데 정렬
             m = len(lines)
             top2 = cy - m * lh / 2
-            sp2 = [_span(inner, top2 + i * lh, lh, cx) for i in range(m)]
+            sp2 = [_span(inner, top2 + i * lh, lh, cx, runs) for i in range(m)]
             if all(
                 sp is not None and (measure(l) + 2 * stroke_w) * scale_x <= sp[1] * 1.04
                 for sp, l in zip(sp2, lines)
@@ -1718,6 +1737,7 @@ def _fit_shape(
     if len(xs) == 0:
         return None
     cx, cy = float(xs.mean()), float(ys.mean())
+    runs = _down_runs(inner)
     for allow_break in (False, True):
         best = None
         lo, hi = min_size, max(min_size, max_size)
@@ -1726,7 +1746,7 @@ def _fit_shape(
             f = _font(font_path, size)
             sw = stroke_fn(size) if stroke_fn else 0
             lh = max(int(size * 1.18), size + 2 * sw)
-            placed = _layout_shape(text, f, inner, cx, cy, lh, allow_break, stroke_w=sw, scale_x=scale_x)
+            placed = _layout_shape(text, f, inner, cx, cy, lh, allow_break, stroke_w=sw, scale_x=scale_x, runs=runs)
             if placed:
                 best = (size, placed)
                 lo = size + 1
