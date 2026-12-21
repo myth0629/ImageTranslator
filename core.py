@@ -1107,7 +1107,37 @@ def clean_text(
             except Exception as e:
                 print(f"LaMa 실패, OpenCV로 대체: {e}")
         if not done:
-            out = cv2.inpaint(out, inpaint_mask, 5, cv2.INPAINT_TELEA)
+            out = _inpaint_telea_local(out, inpaint_mask, 5)
+    return out
+
+
+def _mask_patches(mask: np.ndarray, margin: int) -> list[tuple[int, int, int, int]]:
+    """마스크의 덩어리들을 margin만큼 넓힌 사각형 목록 (x1, y1, x2, y2). 가까운 덩어리는 하나로 묶인다."""
+    H, W = mask.shape
+    # 8배 축소(최대값)해서 덩어리를 찾는다. 평균 축소는 작은 점을 0으로 뭉개 버려서 안 됨
+    hs, ws = (H + 7) // 8, (W + 7) // 8
+    padded = np.zeros((hs * 8, ws * 8), np.uint8)
+    padded[:H, :W] = mask > 0
+    small = padded.reshape(hs, 8, ws, 8).max(axis=(1, 3))
+    pad = max(1, (2 * margin + 7) // 8)
+    grown = cv2.dilate(small, np.ones((2 * pad + 1, 2 * pad + 1), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(grown, connectivity=8)
+    boxes = []
+    for x, y, w, h, _a in stats[1:n]:
+        boxes.append((max(0, x * 8 - margin), max(0, y * 8 - margin), min(W, (x + w) * 8 + margin), min(H, (y + h) * 8 + margin)))
+    return boxes
+
+
+def _inpaint_telea_local(img: np.ndarray, mask: np.ndarray, radius: int) -> np.ndarray:
+    """cv2.inpaint는 이미지 전체를 훑어서 큰 페이지(웹툰)에서 느리다.
+    지울 곳 주변만 잘라서 돌린다. 결과는 반경 밖 픽셀을 쓰지 않으므로 전체 처리와 같다."""
+    H, W = mask.shape
+    boxes = _mask_patches(mask, 4 * radius + 8)
+    if not boxes or sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in boxes) > 0.6 * H * W:
+        return cv2.inpaint(img, mask, radius, cv2.INPAINT_TELEA)
+    out = img.copy()
+    for x1, y1, x2, y2 in boxes:
+        out[y1:y2, x1:x2] = cv2.inpaint(img[y1:y2, x1:x2], mask[y1:y2, x1:x2], radius, cv2.INPAINT_TELEA)
     return out
 
 
@@ -1969,6 +1999,14 @@ def typeset(
 # ---------------------------------------------------------------------------
 
 
+def _diff_patches(orig: np.ndarray, cleaned: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
+    """지운 이미지에서 원본과 달라진 부분만 잘라 둔다 (페이지 메모리를 비워도 지우기를 다시 하지 않게)"""
+    diff = np.any(orig != cleaned, axis=2).astype(np.uint8)
+    if not diff.any():
+        return []
+    return [(x1, y1, cleaned[y1:y2, x1:x2].copy()) for x1, y1, x2, y2 in _mask_patches(diff, 2)]
+
+
 def render(
     image: Image.Image,
     regions: list[Region],
@@ -1988,8 +2026,13 @@ def render(
         bool(use_lama),
         text_mask.shape if text_mask is not None else None,
     )
-    if cache is not None and cache.get("key") == key:
-        cleaned = cache["clean"]
+    if cache is not None and cache.get("key") == key and ("clean" in cache or "patches" in cache):
+        cleaned = cache.get("clean")
+        if cleaned is None:  # 메모리 절약으로 전체 이미지를 버린 경우: 원본 + 바뀐 부분만 붙여 복원
+            cleaned = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR).copy()
+            for x1, y1, patch in cache["patches"]:
+                cleaned[y1 : y1 + patch.shape[0], x1 : x1 + patch.shape[1]] = patch
+            cache["clean"] = cleaned
         colors = cache.get("colors", [r.text_color for r in regions])
         for r, g, w, col in zip(regions, cache["glyphs"], cache.get("warns", [r.warn for r in regions]), colors):
             r.glyph_size = g
@@ -2005,6 +2048,7 @@ def render(
             cache.update(
                 key=key,
                 clean=cleaned,
+                patches=_diff_patches(bgr, cleaned),
                 glyphs=[r.glyph_size for r in regions],
                 warns=[r.warn for r in regions],
                 colors=[list(r.text_color) if r.text_color is not None else None for r in regions],
@@ -2316,6 +2360,101 @@ def natural_key(p: str | Path):
     return [(0, int(t), "") if t.isdigit() else (1, 0, t.lower()) for t in re.split(r"(\d+)", pp.stem)] + [
         (-1, 0, pp.suffix.lower())
     ]
+
+
+# ---------------------------------------------------------------------------
+# 내보내기 이름: 원본 파일/폴더 이름에서 작가·제목 추출
+# ---------------------------------------------------------------------------
+
+_GENERIC_DIRS = {
+    "desktop", "downloads", "download", "documents", "pictures", "images", "image", "img", "imgs",
+    "temp", "tmp", "새 폴더", "바탕 화면", "다운로드", "문서", "사진", "new folder",
+}
+_TRAIL_TAG = re.compile(r"\s*(\[[^\]]*\]|\([^)]*\)|【[^】]*】|\{[^}]*\})\s*$")
+_LEAD_EVENT = re.compile(r"^\s*\((?:C\d+|COMIC[^)]*|[^)]*\d{4}[^)]*)\)\s*", re.I)
+_PAGE_SUFFIX = re.compile(r"[\s_\-.#]*(?:p|page|pg|ch|ep|화|권|_)?\s*\d+\s*$", re.I)
+
+
+def has_hangul(text: str) -> bool:
+    return any("\uac00" <= ch <= "\ud7a3" for ch in text)
+
+
+def parse_work_name(name: str) -> tuple[str, str]:
+    """'[작가] 제목 (원작) [언어]' 같은 이름에서 (작가, 제목)을 뽑는다. 작가가 없으면 ''.
+
+    - '(C99) [서클 (작가)] 제목' → 괄호 안 작가 이름 사용
+    - '작가 - 제목' 형태도 인식
+    """
+    s = re.sub(r"\s+", " ", name.replace("_", " ")).strip()
+    s = _LEAD_EVENT.sub("", s)
+    author = ""
+    m = re.match(r"^\s*[\[【]([^\]】]+)[\]】]\s*(.*)$", s)
+    if m:
+        author, s = m.group(1).strip(), m.group(2)
+        inner = re.search(r"\(([^)]+)\)\s*$", author)
+        if inner:
+            author = inner.group(1).strip()
+    prev = None
+    while prev != s:  # 뒤에 붙은 [언어] (원작) {스캔} 태그 제거
+        prev = s
+        s = _TRAIL_TAG.sub("", s)
+    title = s.strip(" -_.")
+    if not author:
+        m = re.match(r"^(.{1,40}?)\s+-\s+(.+)$", title)
+        if m:
+            author, title = m.group(1).strip(), m.group(2).strip()
+    if not title:
+        title, author = author, ""
+    return author, title
+
+
+def guess_work_source(paths: list[str]) -> str:
+    """페이지들의 원본 이름 중 작품명으로 쓸 것. 공통 폴더 이름이 일반 폴더면 첫 파일 이름을 쓴다."""
+    if not paths:
+        return ""
+    first = Path(paths[0])
+    folder = first.parent.name
+    if folder and folder.lower() not in _GENERIC_DIRS and not re.fullmatch(r"[\d\s_\-.]+", folder):
+        return folder
+    stem = _PAGE_SUFFIX.sub("", first.stem).strip(" -_.")
+    return stem or folder or first.stem
+
+
+def safe_filename(name: str, max_len: int = 120) -> str:
+    """윈도우에서 쓸 수 없는 문자를 바꾸고 길이를 줄인다"""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    if name.upper() in {"CON", "PRN", "AUX", "NUL"} or re.fullmatch(r"(?i)(COM|LPT)\d", name):
+        name = f"_{name}"
+    return name[:max_len].rstrip(" .") or "번역 결과"
+
+
+def format_work_name(author: str, title: str) -> str:
+    author, title = author.strip(), title.strip()
+    return safe_filename(f"[{author}] {title}" if author else title)
+
+
+class _TitleResult(BaseModel):
+    title: str = Field(description="한국어로 옮긴 작품 제목")
+
+
+def translate_title(title: str, api_key: Optional[str], model: str = "", log: Optional[Callable[[str], None]] = None) -> str:
+    """작품 제목을 한국어로. 이미 한글이 있거나 실패하면 원래 제목 그대로."""
+    if not title.strip() or has_hangul(title):
+        return title
+    client = _client(api_key)
+    prompt = (
+        "다음은 만화/웹툰 작품 제목입니다. 한국 정식 발매·통용 제목이 있으면 그것을, 없으면 자연스러운 한국어로 옮기세요. "
+        "고유명사는 한국어 표기로. 설명 없이 제목만.\n\n제목: " + title
+    )
+    try:
+        res = _call_gemini(client, model or DEFAULT_MODEL, [prompt], _TitleResult, retries=2, log=log, thinking_level="low")
+        out = (res.title or "").strip().strip("\"'「」『』")
+        return out or title
+    except Exception as e:
+        if log:
+            log(f"제목 번역 실패, 원래 제목 사용: {e}")
+        return title
 
 
 def unique_stem(name: str, used: set[str]) -> str:

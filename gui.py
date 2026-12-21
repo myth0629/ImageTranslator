@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import html
+import io
 import json
 import os
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import tempfile
 import threading
@@ -36,6 +40,9 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
+    QRadioButton,
     QAbstractItemView,
     QApplication,
     QButtonGroup,
@@ -87,13 +94,17 @@ from core import (
     Region,
     build_context,
     detect_regions,
+    format_work_name,
+    guess_work_source,
+    has_hangul,
+    parse_work_name,
+    translate_title,
     format_usage,
     merge_glossary,
     merge_usage,
     natural_key,
     parse_glossary,
     render,
-    save_regions,
     translate_crops,
     translate_image,
     translate_regions,
@@ -251,7 +262,12 @@ class Page:
     def release_memory(self) -> None:
         self._image = None
         self.result = None
-        self.cache = {}
+        # 지운 결과 전체 이미지는 버리고, 바뀐 부분(patches)·lobe 등 작은 것만 남겨
+        # 다시 볼 때 원문 지우기를 처음부터 하지 않게 한다
+        if "patches" in self.cache:
+            self.cache = {k: v for k, v in self.cache.items() if k != "clean"}
+        else:
+            self.cache = {}
 
     @classmethod
     def clear_image_cache(cls) -> None:
@@ -1275,7 +1291,12 @@ class RenderWorker(QThread):
 
 
 class ExportWorker(QThread):
-    """내보내기(미렌더링 페이지 식자/LaMa + PNG/JSON 저장)를 백그라운드에서 수행한다."""
+    """내보내기를 백그라운드에서 수행한다.
+
+    아직 그려지지 않은 페이지는 여러 장을 동시에 그리고(PNG 인코딩 포함), 순서대로
+    폴더 또는 zip 한 파일에 저장한다. zip은 임시 파일에 쓴 뒤 다 끝나면 이름을 바꾼다."""
+
+    PNG_LEVEL = 3  # 기본 6보다 저장이 약 40% 빠르고 파일은 5% 정도만 큼
 
     progress = Signal(int, int)
     done = Signal(int, str)
@@ -1284,57 +1305,247 @@ class ExportWorker(QThread):
     def __init__(
         self,
         pages: list[Page],
-        out_dir: Path,
+        target: Path,
         font_path: str | None,
         use_lama: bool,
         font_map: dict[str, str] | None,
         active_page: Page | None,
+        as_zip: bool = False,
+        include_json: bool = True,
+        workers: int | None = None,
     ):
         super().__init__()
         self.pages = pages
-        self.out_dir = out_dir
+        self.target = target  # 폴더 경로 또는 .zip 경로
         self.font_path = font_path
         self.use_lama = use_lama
         self.font_map = font_map
         self.active_page = active_page
+        self.as_zip = as_zip
+        self.include_json = include_json
+        self.workers = workers or max(1, min(4, (os.cpu_count() or 2) // 2))
         self._stop_event = threading.Event()
 
     def stop(self):
         self._stop_event.set()
 
+    def _prepare(self, p: Page) -> tuple[bytes, str] | None:
+        """한 페이지를 (필요하면) 그리고 PNG 바이트와 JSON 텍스트를 만든다. 작업 스레드에서 실행"""
+        if self._stop_event.is_set():
+            return None
+        img = p.result
+        if img is None and p.has_output:
+            img = render(p.image, p.regions, self.font_path, p.text_mask, self.use_lama, p.cache, font_map=self.font_map)
+            p.result = img
+        if img is None:
+            return None
+        buf = io.BytesIO()
+        img.save(buf, "PNG", compress_level=self.PNG_LEVEL)
+        js = ""
+        if self.include_json:
+            js = json.dumps(
+                {"image": p.name, "width": p.size[0], "height": p.size[1], "regions": [r.to_dict() for r in p.regions]},
+                ensure_ascii=False,
+                indent=2,
+            )
+        return buf.getvalue(), js
+
     def run(self):
+        tmp_zip: Path | None = None
         try:
             used_stems: set[str] = set()
             total = len(self.pages)
             saved = 0
-            for i, p in enumerate(self.pages, 1):
+            zf = None
+            if self.as_zip:
+                self.target.parent.mkdir(parents=True, exist_ok=True)
+                tmp_zip = self.target.with_name(self.target.name + ".part")
+                zf = zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_STORED)  # PNG는 이미 압축됨
+            else:
+                self.target.mkdir(parents=True, exist_ok=True)
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                # 한꺼번에 다 그리면 메모리가 커지므로 workers*2 장씩만 앞서 나간다
+                pending: list = []
+                it = iter(enumerate(self.pages, 1))
+                for _ in range(self.workers * 2):
+                    nxt = next(it, None)
+                    if nxt is None:
+                        break
+                    pending.append((nxt, pool.submit(self._prepare, nxt[1])))
+                while pending:
+                    (i, p), fut = pending.pop(0)
+                    res = fut.result()
+                    if self._stop_event.is_set():
+                        break
+                    nxt = next(it, None)
+                    if nxt is not None:
+                        pending.append((nxt, pool.submit(self._prepare, nxt[1])))
+                    self.progress.emit(i, total)
+                    if res is not None:
+                        png, js = res
+                        stem = unique_stem(p.name, used_stems)
+                        if zf is not None:
+                            zf.writestr(f"{stem}.png", png)
+                            if js:
+                                zf.writestr(f"{stem}.json", js, compress_type=zipfile.ZIP_DEFLATED)
+                        else:
+                            (self.target / f"{stem}.png").write_bytes(png)
+                            if js:
+                                (self.target / f"{stem}.json").write_text(js, encoding="utf-8")
+                        saved += 1
+                    if total > Page.MAX_CACHED_PAGES and p is not self.active_page:
+                        p.release_memory()
                 if self._stop_event.is_set():
-                    break
-                self.progress.emit(i, total)
-                img = p.result
-                if img is None and p.has_output:
-                    img = render(
-                        p.image,
-                        p.regions,
-                        self.font_path,
-                        p.text_mask,
-                        self.use_lama,
-                        p.cache,
-                        font_map=self.font_map,
-                    )
-                    p.result = img
-                if img is None:
-                    continue
-                stem = unique_stem(p.name, used_stems)
-                img.save(self.out_dir / f"{stem}.png")
-                save_regions(self.out_dir / f"{stem}.json", p.name, p.size, p.regions)
-                saved += 1
-                if total > Page.MAX_CACHED_PAGES and p is not self.active_page:
-                    p.release_memory()
-            self.done.emit(saved, str(self.out_dir))
+                    for _, fut in pending:
+                        fut.cancel()
+            if zf is not None:
+                zf.close()
+                if self._stop_event.is_set():
+                    tmp_zip.unlink(missing_ok=True)
+                else:
+                    os.replace(tmp_zip, self.target)
+                tmp_zip = None
+            self.done.emit(saved, str(self.target))
         except Exception as e:
             traceback.print_exc()
+            if tmp_zip is not None:
+                try:
+                    tmp_zip.unlink(missing_ok=True)
+                except Exception:
+                    pass
             self.failed.emit(str(e))
+
+
+class TitleWorker(QThread):
+    """작품 제목을 한국어로 번역 (내보내기 창에서 백그라운드로)"""
+
+    done = Signal(str, str)  # (원래 제목, 번역 제목)
+
+    def __init__(self, title: str, api_key: str | None, model: str):
+        super().__init__()
+        self.title, self.api_key, self.model = title, api_key, model
+
+    def run(self):
+        try:
+            out = translate_title(self.title, self.api_key, self.model)
+        except Exception:
+            out = self.title
+        self.done.emit(self.title, out)
+
+
+class ExportDialog(QDialog):
+    """내보내기 옵션: 저장 위치, 작가·제목(폴더/zip 이름), 폴더 또는 zip, JSON 포함"""
+
+    def __init__(self, parent, out_dir: str, author: str, title: str, source_title: str, need_translate: bool,
+                 as_zip: bool, include_json: bool, api_key: str | None, model: str):
+        super().__init__(parent)
+        self.setWindowTitle("결과 내보내기")
+        self.setMinimumWidth(520)
+        self._title_edited = False
+        self._source_title = source_title
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        dir_row = QHBoxLayout()
+        self.ed_dir = QLineEdit(out_dir)
+        btn_dir = QPushButton("찾아보기…")
+        btn_dir.clicked.connect(self._pick_dir)
+        dir_row.addWidget(self.ed_dir, 1)
+        dir_row.addWidget(btn_dir)
+        form.addRow("저장 위치", dir_row)
+        self.ed_author = QLineEdit(author)
+        self.ed_author.setPlaceholderText("비우면 제목만 사용")
+        form.addRow("작가", self.ed_author)
+        self.ed_title = QLineEdit(title)
+        self.ed_title.textEdited.connect(lambda *_: setattr(self, "_title_edited", True))
+        form.addRow("제목", self.ed_title)
+        self.lbl_title_note = QLabel(f"원래 제목: {source_title}" if source_title and source_title != title else "")
+        self.lbl_title_note.setProperty("muted", True)
+        self.lbl_title_note.setWordWrap(True)
+        form.addRow("", self.lbl_title_note)
+        fmt_row = QHBoxLayout()
+        self.rb_folder = QRadioButton("폴더")
+        self.rb_zip = QRadioButton("ZIP 파일 하나로")
+        (self.rb_zip if as_zip else self.rb_folder).setChecked(True)
+        fmt_row.addWidget(self.rb_folder)
+        fmt_row.addWidget(self.rb_zip)
+        fmt_row.addStretch(1)
+        form.addRow("형식", fmt_row)
+        self.chk_json = QCheckBox("박스 정보(JSON)도 함께 저장")
+        self.chk_json.setChecked(include_json)
+        form.addRow("", self.chk_json)
+        lay.addLayout(form)
+        self.lbl_preview = QLabel()
+        self.lbl_preview.setWordWrap(True)
+        self.lbl_preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.lbl_preview)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.button(QDialogButtonBox.StandardButton.Ok).setText("내보내기")
+        bb.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
+        bb.accepted.connect(self._accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        for w in (self.ed_dir, self.ed_author, self.ed_title):
+            w.textChanged.connect(self._update_preview)
+        self.rb_zip.toggled.connect(self._update_preview)
+        self._update_preview()
+        self.title_worker: TitleWorker | None = None
+        if need_translate:
+            self.lbl_title_note.setText(f"원래 제목: {source_title} · 한국어로 번역 중…")
+            self.title_worker = TitleWorker(source_title, api_key, model)
+            self.title_worker.done.connect(self._on_title)
+            self.title_worker.start()
+
+    def _on_title(self, src: str, out: str):
+        if src != self._source_title:
+            return
+        if not self._title_edited and out:
+            self.ed_title.setText(out)
+        note = f"원래 제목: {src}" if out != src else f"원래 제목: {src} · 번역하지 못해 그대로 사용"
+        self.lbl_title_note.setText(note)
+
+    def _pick_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "저장할 폴더", self.ed_dir.text())
+        if d:
+            self.ed_dir.setText(d)
+
+    def work_name(self) -> str:
+        return format_work_name(self.ed_author.text(), self.ed_title.text())
+
+    def target(self) -> Path:
+        base = Path(self.ed_dir.text().strip())
+        name = self.work_name()
+        return base / (f"{name}.zip" if self.rb_zip.isChecked() else name)
+
+    def _update_preview(self, *_):
+        if not self.ed_dir.text().strip():
+            self.lbl_preview.setText("저장 위치를 고르세요.")
+            return
+        t = self.target()
+        kind = "ZIP 파일" if self.rb_zip.isChecked() else "폴더"
+        self.lbl_preview.setText(f"만들어질 {kind}: <b>{html.escape(t.name)}</b>")
+        self.lbl_preview.setToolTip(str(t))
+
+    def _accept(self):
+        d = self.ed_dir.text().strip()
+        if not d or not Path(d).is_dir():
+            QMessageBox.warning(self, "내보내기", "저장 위치 폴더가 없습니다.")
+            return
+        if not self.ed_title.text().strip():
+            QMessageBox.warning(self, "내보내기", "제목을 입력하세요.")
+            return
+        t = self.target()
+        if t.exists():
+            what = "파일" if t.is_file() else "폴더"
+            ans = QMessageBox.question(self, "내보내기", f"이미 같은 이름의 {what}이 있습니다. 덮어쓸까요?\n{t}")
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self.accept()
+
+    def done(self, r):  # 창을 닫을 때 번역 스레드가 끝나길 잠깐 기다림
+        if self.title_worker is not None and self.title_worker.isRunning():
+            self.title_worker.done.disconnect()
+            self.title_worker.wait(100)
+        super().done(r)
 
 
 # ---------------------------------------------------------------------------
@@ -1357,6 +1568,7 @@ class MainWindow(QMainWindow):
         self.upd_check_worker: UpdateCheckWorker | None = None
         self.upd_dl_worker: UpdateDownloadWorker | None = None
         self.render_worker: RenderWorker | None = None
+        self.prefetch_worker: RenderWorker | None = None  # 다음 페이지를 미리 그려 둠
         self.export_worker: ExportWorker | None = None
         self.thumb_worker: ThumbWorker | None = None
         self._render_gen = 0
@@ -1364,6 +1576,7 @@ class MainWindow(QMainWindow):
         self._thumb_queue: list[Page] = []
         self._thumb_lock = threading.Lock()
         self.project_path: str | None = None
+        self.export_meta: dict = {}  # 내보내기 폴더 이름(작가·번역된 제목). 프로젝트에 저장
         self.dirty = False
         self._filling_table = False
         self._updating_detail = False
@@ -1383,6 +1596,8 @@ class MainWindow(QMainWindow):
         self._update_status_pills()
 
         self.rerender_timer = QTimer(self, singleShot=True, interval=250)
+        self.prefetch_timer = QTimer(self, singleShot=True, interval=400)
+        self.prefetch_timer.timeout.connect(self._start_prefetch)
         self.rerender_timer.timeout.connect(self.rerender_current)
 
         self._upd_timer = QTimer(self, singleShot=True, interval=2500)
@@ -2565,6 +2780,7 @@ class MainWindow(QMainWindow):
             return
         self._reset_pages()
         self.ed_auto.clear()
+        self.export_meta = {}
         self.project_path = None
         self.dirty = False
         self._update_title()
@@ -2590,6 +2806,7 @@ class MainWindow(QMainWindow):
             "version": 1,
             "glossary": self.ed_glossary.toPlainText(),
             "auto_glossary": self.ed_auto.toPlainText(),
+            "export": self.export_meta,
             "settings": {
                 "direction": self.cb_dir.currentData() or "rtl",
                 "font": self.ed_font.text(),
@@ -2675,6 +2892,8 @@ class MainWindow(QMainWindow):
             self._append_page(page)
         self.ed_glossary.setPlainText(data.get("glossary", ""))
         self.ed_auto.setPlainText(data.get("auto_glossary", ""))
+        exp = data.get("export")
+        self.export_meta = exp if isinstance(exp, dict) else {}
         ps = data.get("settings")
         if isinstance(ps, dict):
             if "direction" in ps:
@@ -2729,6 +2948,7 @@ class MainWindow(QMainWindow):
             return
         self._upd_timer.stop()
         self.rerender_timer.stop()
+        self.prefetch_timer.stop()
         self._render_pending = None
         for w in (self.worker, self.dl_worker, self.upd_dl_worker, self.export_worker, self.thumb_worker):
             if w and w.isRunning():
@@ -2743,6 +2963,7 @@ class MainWindow(QMainWindow):
             self.upd_dl_worker,
             self.export_worker,
             self.render_worker,
+            self.prefetch_worker,
             self.thumb_worker,
         ):
             if w and w.isRunning():
@@ -3088,6 +3309,60 @@ class MainWindow(QMainWindow):
             pg, do_render, keep_view = pending
             if pg in self.pages and pg is self.page():
                 self._request_view_load(pg, do_render=do_render, keep_view=keep_view)
+                return
+        self.prefetch_timer.start()
+
+    def _prefetch_target(self) -> Page | None:
+        """지금 페이지 바로 다음(없으면 이전) 페이지 중 결과가 있는데 아직 안 그려진 것"""
+        if self.current < 0:
+            return None
+        for idx in (self.current + 1, self.current - 1):
+            if 0 <= idx < len(self.pages):
+                p = self.pages[idx]
+                if p.has_output and p.result is None and p.regions and p.status != Page.RUNNING:
+                    return p
+        return None
+
+    def _start_prefetch(self):
+        if self._busy() or self.act_edit.isChecked():
+            return
+        if self.render_worker is not None and self.render_worker.isRunning():
+            self.prefetch_timer.start()
+            return
+        if self.prefetch_worker is not None and self.prefetch_worker.isRunning():
+            return
+        page = self._prefetch_target()
+        if page is None:
+            return
+        w = RenderWorker(
+            -1,
+            page,
+            do_render=True,
+            keep_view=True,
+            font_path=self.ed_font.text() or None,
+            use_lama=self.chk_lama.isChecked(),
+            font_map=self._font_map() or None,
+        )
+        snap = [r.to_dict() for r in page.regions]
+        w.done.connect(lambda _g, pg, mode, img, _q, meta, cache, _k, snap=snap: self._on_prefetch_done(pg, mode, img, meta, cache, snap))
+        self.prefetch_worker = w
+        w.start()
+
+    def _on_prefetch_done(self, page: Page, mode: str, pil_img, meta, new_cache, snap: list):
+        if mode != "render" or page not in self.pages or page.result is not None:
+            return
+        if [r.to_dict() for r in page.regions] != snap:  # 그리는 동안 박스·번역이 바뀜
+            return
+        if meta is not None and len(meta) == len(page.regions):
+            for r, (g, w, col) in zip(page.regions, meta):
+                r.glyph_size = g
+                r.warn = w
+                r.text_color = list(col) if col is not None else None
+        if new_cache is not None:
+            page.cache = new_cache
+        page.result = pil_img
+        if page is self.page() and not self.act_edit.isChecked():
+            self.refresh_view(keep_view=True)  # 기다리던 페이지면 바로 표시
 
     def refresh_view(self, keep_view: bool = False):
         page = self.page()
@@ -3126,6 +3401,7 @@ class MainWindow(QMainWindow):
                 self.view.set_image(page.result, keep_view=keep_view, orig_img=orig_img)
                 self._update_status_pills()
                 self.on_row_selected()
+                self.prefetch_timer.start()
             else:
                 self.view.set_compare_mode(False)
                 if page._image is not None:
@@ -3860,6 +4136,15 @@ class MainWindow(QMainWindow):
         self.refresh_view(keep_view=True)
 
     # ===== 내보내기 ==========================================================
+    def _work_info(self) -> tuple[str, str, str, bool]:
+        """(작가, 제목, 원래 제목, 제목 번역 필요 여부). 프로젝트에 저장된 값이 있으면 그것을 쓴다"""
+        meta = self.export_meta or {}
+        source = guess_work_source([p.path for p in self.pages])
+        author, src_title = parse_work_name(source)
+        if meta.get("source") == source and meta.get("title"):
+            return meta.get("author", author), meta["title"], src_title, False
+        return author, src_title, src_title, bool(src_title) and not has_hangul(src_title)
+
     def export_results(self):
         if self._busy():
             return
@@ -3867,28 +4152,52 @@ class MainWindow(QMainWindow):
         if not done:
             QMessageBox.information(self, "내보내기", "아직 번역된 페이지가 없습니다.")
             return
-        d = QFileDialog.getExistingDirectory(self, "저장할 폴더", self.settings.value("out_dir", ""))
-        if not d:
+        author, title, src_title, need_tr = self._work_info()
+        dlg = ExportDialog(
+            self,
+            self.settings.value("out_dir", ""),
+            author,
+            title,
+            src_title,
+            need_tr,
+            as_zip=str(self.settings.value("export_zip", "false")).lower() == "true",
+            include_json=str(self.settings.value("export_json", "true")).lower() == "true",
+            api_key=self.ed_key.text().strip() or None,
+            model=self.cb_model.currentText().strip() or DEFAULT_MODEL,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        self.settings.setValue("out_dir", d)
-        out = Path(d)
+        self.settings.setValue("out_dir", dlg.ed_dir.text().strip())
+        self.settings.setValue("export_zip", dlg.rb_zip.isChecked())
+        self.settings.setValue("export_json", dlg.chk_json.isChecked())
+        new_meta = {
+            "source": guess_work_source([p.path for p in self.pages]),
+            "author": dlg.ed_author.text().strip(),
+            "title": dlg.ed_title.text().strip(),
+        }
+        if new_meta != self.export_meta:
+            self.export_meta = new_meta
+            self.mark_dirty()
+        target = dlg.target()
         self.export_worker = ExportWorker(
             done,
-            out,
+            target,
             self.ed_font.text() or None,
             self.chk_lama.isChecked(),
             self._font_map() or None,
             self.page(),
+            as_zip=dlg.rb_zip.isChecked(),
+            include_json=dlg.chk_json.isChecked(),
         )
         self.progress.setRange(0, len(done))
         self.progress.setValue(0)
         self.progress.setFormat("내보내기 %v / %m")
         self.progress.show()
         self.export_worker.progress.connect(lambda i, total: (self.progress.setRange(0, total), self.progress.setValue(i)))
-        self.export_worker.done.connect(lambda n, out_dir: self.statusBar().showMessage(f"{n}장 내보냄 → {out_dir}", 6000))
+        self.export_worker.done.connect(lambda n, out: self.statusBar().showMessage(f"{n}장 내보냄 → {out}", 8000))
         self.export_worker.failed.connect(lambda m: QMessageBox.warning(self, "내보내기 실패", m))
         self.export_worker.finished.connect(lambda: (self.progress.hide(), self._update_buttons()))
-        self.statusBar().showMessage(f"{len(done)}장 내보내는 중…")
+        self.statusBar().showMessage(f"{len(done)}장 내보내는 중… → {target}")
         self.export_worker.start()
         self._update_buttons()
 

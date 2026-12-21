@@ -254,13 +254,65 @@ class TestGUI(unittest.TestCase):
         pg.status = gui.Page.DONE
         out_dir = self.td / "exp_out"
         out_dir.mkdir()
-        with mock.patch("gui.QFileDialog.getExistingDirectory", return_value=str(out_dir)):
+        self.win.export_meta = {"source": gui.guess_work_source([pg.path]), "author": "작가", "title": "제목"}
+
+        def accept(dlg):
+            dlg.ed_dir.setText(str(out_dir))
+            return gui.QDialog.DialogCode.Accepted
+
+        with mock.patch.object(gui.ExportDialog, "exec", accept), mock.patch("gui.translate_title") as tr:
             self.win.export_results()
+        tr.assert_not_called()  # 프로젝트에 저장된 제목이 있으면 다시 번역하지 않음
         self.assertIsNotNone(self.win.export_worker)
         self.assertTrue(self.win.export_worker.wait(5000))
         self.qtapp.processEvents()
-        self.assertTrue((out_dir / "async.png").is_file())
-        self.assertTrue((out_dir / "async.json").is_file())
+        self.assertTrue((out_dir / "[작가] 제목" / "async.png").is_file())
+        self.assertTrue((out_dir / "[작가] 제목" / "async.json").is_file())
+
+        # zip 선택
+        def accept_zip(dlg):
+            dlg.ed_dir.setText(str(out_dir))
+            dlg.rb_zip.setChecked(True)
+            dlg.chk_json.setChecked(False)
+            return gui.QDialog.DialogCode.Accepted
+
+        with mock.patch.object(gui.ExportDialog, "exec", accept_zip):
+            self.win.export_results()
+        self.assertTrue(self.win.export_worker.wait(5000))
+        self.qtapp.processEvents()
+        import zipfile
+
+        with zipfile.ZipFile(out_dir / "[작가] 제목.zip") as zf:
+            self.assertEqual(zf.namelist(), ["async.png"])
+        self.assertFalse((out_dir / "[작가] 제목.zip.part").exists())
+
+    def test_export_dialog_translates_foreign_title(self):
+        d = self.td / "[山田] 夏の終わり [Digital]"
+        d.mkdir()
+        Image.new("RGB", (40, 40), "white").save(d / "001.png")
+        self.win.add_paths([str(d)])
+        author, title, src, need = self.win._work_info()
+        self.assertEqual((author, title, src, need), ("山田", "夏の終わり", "夏の終わり", True))
+        with mock.patch("gui.translate_title", return_value="여름의 끝") as tr:
+            dlg = gui.ExportDialog(self.win, str(self.td), author, title, src, need, False, True, None, "m")
+            self.assertTrue(dlg.title_worker.wait(3000))
+            self.qtapp.processEvents()
+        tr.assert_called_once()
+        self.assertEqual(dlg.ed_title.text(), "여름의 끝")
+        self.assertEqual(dlg.target(), self.td / "[山田] 여름의 끝")
+        dlg.rb_zip.setChecked(True)
+        self.assertEqual(dlg.target(), self.td / "[山田] 여름의 끝.zip")
+        dlg.reject()
+
+    def test_released_page_keeps_erase_patches(self):
+        page = gui.Page.__new__(gui.Page)
+        page._image, page.result = object(), object()
+        page.cache = {"key": 1, "clean": object(), "patches": [], "lobes": {}}
+        page.release_memory()
+        self.assertEqual(set(page.cache), {"key", "patches", "lobes"})
+        page.cache = {"key": 1, "clean": object()}  # 예전 형식 캐시는 통째로 비움
+        page.release_memory()
+        self.assertEqual(page.cache, {})
 
     def test_update_menu_and_title_version(self):
         import updater

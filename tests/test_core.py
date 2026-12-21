@@ -707,3 +707,68 @@ class TestLayoutFastPaths(unittest.TestCase):
         self.assertLess(xs.max() - xs.min(), 300)
         self.assertGreater(ys.max() - ys.min(), 180)
         self.assertLess(ys.max() - ys.min(), 220)
+
+
+class TestWorkName(unittest.TestCase):
+    def test_parse_work_name(self):
+        cases = {
+            "(C99) [サークル (山田太郎)] 夏の終わり (オリジナル) [Korean] [Digital]": ("山田太郎", "夏の終わり"),
+            "[Author Name] Some Title Vol.2 [English]": ("Author Name", "Some Title Vol.2"),
+            "작가 - 제목입니다": ("작가", "제목입니다"),
+            "夏の終わり": ("", "夏の終わり"),
+        }
+        for name, want in cases.items():
+            self.assertEqual(core.parse_work_name(name), want, name)
+
+    def test_guess_source_and_safe_name(self):
+        self.assertEqual(core.guess_work_source(["C:/x/Downloads/[作者] 本/001.jpg"]), "[作者] 本")
+        self.assertEqual(core.guess_work_source(["C:/x/Downloads/MyTitle_01.jpg"]), "MyTitle")
+        self.assertEqual(core.format_work_name("a", 'b:c?'), "[a] b c")
+        self.assertEqual(core.format_work_name("", "제목"), "제목")
+
+    def test_translate_title_skips_korean_and_falls_back(self):
+        with mock.patch.object(core, "_call_gemini") as call:
+            self.assertEqual(core.translate_title("한국어 제목", "k"), "한국어 제목")
+            call.assert_not_called()
+        with mock.patch.object(core, "_client"), mock.patch.object(core, "_call_gemini", side_effect=RuntimeError("x")):
+            self.assertEqual(core.translate_title("Title", "k"), "Title")
+        with mock.patch.object(core, "_client"), mock.patch.object(
+            core, "_call_gemini", return_value=core._TitleResult(title="「제목」")
+        ):
+            self.assertEqual(core.translate_title("Title", "k"), "제목")
+
+
+class TestEraseCache(unittest.TestCase):
+    def test_render_rebuilds_clean_from_patches_identically(self):
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        im = Image.new("RGB", (600, 900), "white")
+        d = ImageDraw.Draw(im)
+        d.ellipse([100, 100, 500, 400], outline="black", width=4)
+        d.text((260, 240), "TEXT", fill="black")
+        for y in range(500, 900, 6):
+            d.line([(0, y), (600, y + 40)], fill=(90, 90, 90), width=2)  # 그림 배경 위 글자 → inpaint
+        d.text((250, 700), "SFX!!", fill="black")
+        regs = [core.Region(220, 220, 380, 280, "TEXT", "텍스트", "bubble"), core.Region(230, 680, 330, 730, "SFX", "쾅", "sfx")]
+        R = lambda: [core.Region.from_dict(r.to_dict()) for r in regs]
+        cache = {}
+        a = np.asarray(core.render(im, R(), None, None, False, cache))
+        self.assertIn("patches", cache)
+        light = {k: v for k, v in cache.items() if k != "clean"}
+        with mock.patch.object(core, "clean_text", side_effect=AssertionError("다시 지우면 안 됨")):
+            b = np.asarray(core.render(im, R(), None, None, False, light))
+        self.assertTrue(np.array_equal(a, b))
+
+    def test_local_inpaint_matches_full(self):
+        import numpy as np
+        import cv2
+
+        rng = np.random.default_rng(1)
+        img = rng.integers(0, 255, (700, 500, 3), dtype=np.uint8)
+        mask = np.zeros((700, 500), np.uint8)
+        mask[100:130, 50:120] = 1
+        mask[600:640, 400:470] = 1
+        mask[300, 250] = 1  # 한 점짜리도 빠지면 안 됨
+        full = cv2.inpaint(img, mask, 5, cv2.INPAINT_TELEA)
+        self.assertTrue(np.array_equal(core._inpaint_telea_local(img, mask, 5), full))
