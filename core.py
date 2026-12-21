@@ -1889,7 +1889,7 @@ def translate_image(
     regions: list[Region] = []
     slice_auto: dict[str, str] = {}
     prev_ye = 0
-    use_mask = detector == "local"
+    use_mask = detector == "local" and _local_mask_available()
     if detector == "gemini" and local_mask:
         try:
             import models
@@ -1912,9 +1912,10 @@ def translate_image(
             import models
 
             log("  로컬 모델로 글자 위치 찾는 중…")
-            boxes, m = models.detect_text(part)
-            full_mask[ys:ye] = np.maximum(full_mask[ys:ye], m)
-            boxes = _reading_order(boxes, part.height, rtl=rtl)
+            layout, m = models.detect_layout(part)
+            if full_mask is not None and m is not None:
+                full_mask[ys:ye] = np.maximum(full_mask[ys:ye], m)
+            boxes = [b[:4] for b in _reading_order(layout, part.height, rtl=rtl)]
             page_fn = lambda: translate_boxes_with_page(
                 part,
                 boxes,
@@ -2000,6 +2001,129 @@ def translate_image(
     if mask_out is not None and full_mask is not None:
         mask_out.append(full_mask)
     return render(image, regions, font_path, full_mask, use_lama, render_cache, font_map=font_map), regions
+
+
+def _local_mask_available() -> bool:
+    try:
+        import models
+
+        return models.is_available("detector")
+    except Exception:
+        return False
+
+
+def detect_regions(
+    image: Image.Image,
+    rtl: bool = True,
+    log: Callable[[str], None] = print,
+    stop_event: Optional[threading.Event] = None,
+) -> tuple[list[Region], Optional[np.ndarray]]:
+    """[1차 스캔] 로컬 감지 모델로 글자 박스만 찾는다 (Gemini 호출 없음).
+    반환: (번역이 비어 있는 Region 목록, 글자 픽셀 마스크 또는 None)"""
+    import models
+
+    image = image.convert("RGB")
+    spans = split_tall_image(image)
+    regions: list[Region] = []
+    full_mask = np.zeros((image.height, image.width), np.uint8) if _local_mask_available() else None
+    prev_ye = 0
+    for i, (ys, ye) in enumerate(spans):
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("작업이 중지되었습니다.")
+        if len(spans) > 1:
+            log(f"  조각 {i + 1}/{len(spans)} 감지 중…")
+        part = image.crop((0, ys, image.width, ye))
+        layout, m = models.detect_layout(part)
+        if full_mask is not None and m is not None:
+            full_mask[ys:ye] = np.maximum(full_mask[ys:ye], m)
+        found = [Region(x1, y1 + ys, x2, y2 + ys, "", "", kind) for x1, y1, x2, y2, kind in _reading_order(layout, part.height, rtl)]
+        if i == 0:
+            regions.extend(found)
+        else:
+            _merge_slice_regions(regions, found, prev_ye, ys)
+        prev_ye = ye
+    log(f"  박스 {len(regions)}개 감지")
+    return regions, full_mask
+
+
+def translate_regions(
+    image: Image.Image,
+    regions: list[Region],
+    api_key: Optional[str] = None,
+    model: str = DEFAULT_MODEL,
+    glossary: str = "",
+    include_sfx: bool = False,
+    log: Callable[[str], None] = print,
+    mode: str = "auto",
+    context: str = "",
+    names_out: Optional[list] = None,
+    stop_event: Optional[threading.Event] = None,
+    rtl: bool = True,
+    thinking_level: Optional[str] = None,
+) -> tuple[list[Region], int]:
+    """[박스 기준 번역] 이미 정해진 박스(1차 스캔 + 사용자 수정)는 그대로 두고 번역만 받는다.
+    박스마다 번호를 그려 페이지째 보내고, 차단되면 박스 부분만 잘라 보낸다.
+    반환: (번역된 Region 목록 — 박스 위치는 입력 그대로, 번역할 글자가 없어 뺀 박스 수)"""
+    image = image.convert("RGB")
+    spans = split_tall_image(image)
+    # 박스는 중심이 들어가는 조각 하나에만 배정 (조각이 겹쳐도 중복 번역 없음)
+    owner: dict[int, int] = {}
+    for idx, r in enumerate(regions):
+        cy = (r.y1 + r.y2) / 2
+        owner[idx] = next((k for k, (ys, ye) in enumerate(spans) if ys <= cy < ye), len(spans) - 1)
+    results: dict[int, Region] = {}
+    auto: dict[str, str] = {}
+    for k, (ys, ye) in enumerate(spans):
+        idxs = [i for i in range(len(regions)) if owner[i] == k]
+        if not idxs:
+            continue
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("작업이 중지되었습니다.")
+        if len(spans) > 1:
+            log(f"  조각 {k + 1}/{len(spans)} 번역 중…")
+        top = max(0, min(regions[i].y1 for i in idxs) - 8) if len(spans) > 1 else 0
+        top = min(top, ys)
+        bot = max(ye, max(regions[i].y2 for i in idxs) + 8) if len(spans) > 1 else image.height
+        bot = min(bot, image.height)
+        part = image.crop((0, top, image.width, bot))
+        band = max(1, part.height // 10)
+        order = sorted(
+            idxs,
+            key=lambda i: ((regions[i].y1 + regions[i].y2) // 2 // band, -regions[i].x2 if rtl else regions[i].x1),
+        )
+        boxes = [(regions[i].x1, regions[i].y1 - top, regions[i].x2, regions[i].y2 - top) for i in order]
+        done_ctx = [results[i] for i in sorted(results)]
+        ctx = context if not done_ctx else build_context(done_ctx)
+        gl = merge_glossary(glossary, auto)
+        kw = dict(context=ctx, log=log, stop_event=stop_event, rtl=rtl, thinking_level=thinking_level)
+        if mode == "text":
+            found, names = translate_crops(part, boxes, api_key, model, gl, **kw)
+        else:
+            try:
+                found, names = translate_boxes_with_page(part, boxes, api_key, model, gl, include_sfx, **kw)
+            except ContentBlocked as e:
+                if mode == "page":
+                    raise RuntimeError(f"안전 필터에 막혔습니다: {e}. '텍스트만' 모드로 다시 시도해 보세요.")
+                log(f"  페이지가 차단됨({e}) → 박스 부분만 잘라서 다시 시도")
+                try:
+                    found, names = translate_crops(part, boxes, api_key, model, gl, **kw)
+                except ContentBlocked as e2:
+                    raise RuntimeError(f"텍스트만 보내도 차단됨: {e2}")
+        for a, b in names:
+            auto.setdefault(a, b)
+        if names_out is not None:
+            names_out.extend(names)
+        by_box = {(f.x1, f.y1, f.x2, f.y2): f for f in found}
+        for i, bx in zip(order, boxes):
+            f = by_box.get(bx)
+            if f is None or (f.kind == "sfx" and not include_sfx):
+                continue
+            src = regions[i]
+            results[i] = Region(src.x1, src.y1, src.x2, src.y2, f.original, f.translation, f.kind)
+    out = [results[i] for i in range(len(regions)) if i in results]
+    skipped = len(regions) - len(out)
+    log(f"  박스 {len(out)}개 번역" + (f", 번역할 글자가 없어 {skipped}개 제외" if skipped else ""))
+    return out, skipped
 
 
 def draw_debug(image: Image.Image, regions: list[Region]) -> Image.Image:

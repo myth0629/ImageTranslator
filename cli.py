@@ -58,7 +58,7 @@ def cmd_translate(args):
             is_file = False
         glossary = g.read_text(encoding="utf-8") if is_file else args.glossary
 
-    need = (["detector"] if args.detector == "local" else []) + (["lama"] if args.lama else [])
+    need = (["bubble_detector", "detector"] if args.detector == "local" else []) + (["lama"] if args.lama else [])
     if args.device != "auto" or need:
         import models
 

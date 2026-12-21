@@ -1,7 +1,8 @@
 """
 선택 기능용 로컬 AI 모델 (ONNX, CPU로 동작)
 
-- 텍스트 감지: comic-text-detector  → 글자 위치 박스 + 글자 픽셀 마스크
+- 말풍선 감지: comic-text-and-bubble-detector (RT-DETR-v2) → 대사 위치 박스 (주력)
+- 텍스트 감지: comic-text-detector  → 글자 픽셀 마스크 + 그림 위 글자(효과음) 보충 박스
 - 인페인팅  : LaMa                    → 그림 위 글자를 지운 자리를 자연스럽게 복원
 
 모델 파일은 처음 쓸 때 models 폴더로 자동 다운로드된다.
@@ -20,6 +21,12 @@ import numpy as np
 from PIL import Image
 
 MODELS = {
+    "bubble_detector": {
+        "file": "comic_bubble_detector_int8.onnx",
+        "url": "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector_int8.onnx",
+        "size_mb": 44,
+        "label": "말풍선 감지 모델 (comic-text-and-bubble-detector)",
+    },
     "detector": {
         "file": "comictextdetector.pt.onnx",
         "url": "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/comictextdetector.pt.onnx",
@@ -57,6 +64,23 @@ def onnx_ok() -> bool:
 
 def is_available(key: str) -> bool:
     return onnx_ok() and model_path(key).is_file()
+
+
+# '로컬 감지 모델' 선택 시 필요한 모델들
+LOCAL_DETECTOR_KEYS = ["bubble_detector", "detector"]
+
+
+def local_detector_ready() -> bool:
+    return all(is_available(k) for k in LOCAL_DETECTOR_KEYS)
+
+
+def any_local_detector() -> bool:
+    """감지 모델 중 하나라도 있으면 '로컬 감지' 설정을 유지 (없는 쪽은 번역 시작 때 받기를 권함)"""
+    return any(is_available(k) for k in LOCAL_DETECTOR_KEYS)
+
+
+def missing_local_detector() -> list[str]:
+    return [k for k in LOCAL_DETECTOR_KEYS if not is_available(k)]
 
 
 def download(
@@ -353,6 +377,69 @@ def detect_text(image: Image.Image, conf: float = 0.3, mask_thr: float = 0.3):
     x = np.ascontiguousarray(im.transpose(2, 0, 1)[None].astype(np.float32) / 255.0)
     blk, seg, _det = _run_with_fallback("detector", {sess.get_inputs()[0].name: x})
     return _postprocess(blk, seg, r, nw, nh, W, H, conf, mask_thr)
+
+
+# 말풍선 감지 모델 클래스 → 대략적인 종류 (최종 종류는 번역 때 Gemini가 다시 판단)
+BUBBLE_LABEL_KIND = {1: "bubble", 2: "narration"}
+
+
+def detect_bubbles(image: Image.Image, conf: float = 0.4) -> list[tuple[int, int, int, int, str]]:
+    """RT-DETR 말풍선 감지 모델로 글자 박스를 찾는다.
+    반환: [(x1, y1, x2, y2, kind)] — 말풍선 안 글자는 "bubble", 말풍선 밖 글자는 "narration".
+    """
+    sess = _session("bubble_detector")
+    rgb = image.convert("RGB")
+    W, H = rgb.size
+    x = np.asarray(rgb.resize((640, 640), Image.BILINEAR), np.float32).transpose(2, 0, 1)[None] / 255.0
+    x = np.ascontiguousarray(x)
+    ins = sess.get_inputs()
+    feed = {ins[0].name: x}
+    if len(ins) > 1:
+        feed[ins[1].name] = np.array([[W, H]], np.int64)
+    labels, boxes, scores = _run_with_fallback("bubble_detector", feed)
+    labels, boxes, scores = labels[0], boxes[0], scores[0]
+    sel = (scores >= conf) & np.isin(labels, list(BUBBLE_LABEL_KIND))
+    labels, boxes, scores = labels[sel], boxes[sel], scores[sel]
+    out: list[tuple[int, int, int, int, str]] = []
+    if len(boxes):
+        for i in _nms(boxes.astype(np.float32), scores, 0.5):
+            x1, y1, x2, y2 = boxes[i].tolist()
+            x1, y1 = max(0, int(x1)), max(0, int(y1))
+            x2, y2 = min(W, int(round(x2))), min(H, int(round(y2)))
+            if x2 - x1 >= 6 and y2 - y1 >= 6:
+                out.append((x1, y1, x2, y2, BUBBLE_LABEL_KIND[int(labels[i])]))
+    return out
+
+
+def _coverage(box, others) -> float:
+    area = max(1, (box[2] - box[0]) * (box[3] - box[1]))
+    covered = 0
+    for o in others:
+        ix = min(box[2], o[2]) - max(box[0], o[0])
+        iy = min(box[3], o[3]) - max(box[1], o[1])
+        if ix > 0 and iy > 0:
+            covered += ix * iy
+    return covered / area
+
+
+def detect_layout(image: Image.Image) -> tuple[list[tuple[int, int, int, int, str]], Optional[np.ndarray]]:
+    """로컬 감지: 말풍선 감지 모델 박스(주력) + comic-text-detector가 찾은 나머지 글자(효과음 등) + 글자 마스크.
+    둘 중 받아둔 모델만 사용한다. 반환: ([(x1, y1, x2, y2, kind)], 글자 마스크 또는 None)"""
+    boxes: list[tuple[int, int, int, int, str]] = []
+    mask: Optional[np.ndarray] = None
+    if is_available("bubble_detector"):
+        boxes = detect_bubbles(image)
+    if is_available("detector"):
+        ctd_boxes, mask = detect_text(image)
+        if not boxes:
+            return [(*b, "bubble") for b in ctd_boxes], mask
+        main = [b[:4] for b in boxes]
+        for b in ctd_boxes:
+            if _coverage(b, main) < 0.3:  # 말풍선 감지가 놓친 그림 위 글자
+                boxes.append((*b, "sfx"))
+    elif not boxes and not is_available("bubble_detector"):
+        raise RuntimeError("로컬 감지 모델이 없습니다. 먼저 다운로드하세요.")
+    return boxes, mask
 
 
 # ---------------------------------------------------------------------------

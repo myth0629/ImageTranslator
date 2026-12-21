@@ -70,6 +70,7 @@ from core import (
     WARN_TEXT,
     Region,
     build_context,
+    detect_regions,
     merge_glossary,
     natural_key,
     parse_glossary,
@@ -77,6 +78,7 @@ from core import (
     save_regions,
     translate_crops,
     translate_image,
+    translate_regions,
     unique_stem,
 )
 import models
@@ -187,6 +189,7 @@ def _unprotect_secret(blob: str) -> str:
 
 class Page:
     WAIT, RUNNING, DONE, FAILED = "대기", "번역 중…", "완료", "실패"
+    SCANNED = "박스 확인"  # 1차 스캔으로 박스만 잡힌 상태 (번역 전)
     MAX_CACHED_PAGES = 12
     MAX_UNDO = 50
     _image_lru: OrderedDict[int, "Page"] = OrderedDict()
@@ -266,7 +269,7 @@ class Page:
 
     @property
     def has_output(self) -> bool:
-        return self.status == Page.DONE or bool(self.regions)
+        return self.status == Page.DONE or (bool(self.regions) and self.status != Page.SCANNED)
 
 
 # ---------------------------------------------------------------------------
@@ -692,8 +695,51 @@ class TranslateWorker(QThread):
         masks: list = []
         cache: dict = {}
         try:
+            task = self.opts.get("task", "translate")
+            if task == "scan":
+                regions, mask = detect_regions(
+                    page.image,
+                    rtl=self.opts.get("rtl", True),
+                    log=lambda m, n=page.name: self.log.emit(f"{n}: {m.strip()}"),
+                    stop_event=self._stop_event,
+                )
+                self.page_done.emit(idx, None, regions, {"mask": mask, "scanned": True})
+                return
             with self._lock:
                 glossary = merge_glossary(self.opts["glossary"], self.auto if self.opts["collect_names"] else {})
+            if task == "boxes":
+                src = [Region.from_dict(r.to_dict()) for r in page.regions]
+                regions, skipped = translate_regions(
+                    page.image,
+                    src,
+                    self.opts["api_key"],
+                    self.opts["model"],
+                    glossary,
+                    self.opts["sfx"],
+                    log=lambda m, n=page.name: self.log.emit(f"{n}: {m.strip()}"),
+                    mode=self.opts["mode"],
+                    context=self._context_for(idx),
+                    names_out=names,
+                    stop_event=self._stop_event,
+                    rtl=self.opts.get("rtl", True),
+                    thinking_level=self.opts.get("thinking_level"),
+                )
+                mask = page.text_mask
+                out = render(
+                    page.image,
+                    regions,
+                    self.opts["font"] or None,
+                    mask,
+                    self.opts["use_lama"],
+                    cache,
+                    font_map=self.opts.get("font_map"),
+                )
+                with self._lock:
+                    self.fresh[idx] = regions
+                    for k, v in names:
+                        self.auto.setdefault(k, v)
+                self.page_done.emit(idx, out, regions, {"names": names, "mask": mask, "cache": cache, "skipped": skipped})
+                return
             out, regions = translate_image(
                 page.image,
                 self.opts["api_key"],
@@ -1084,6 +1130,28 @@ class MainWindow(QMainWindow):
         self.act_clear = self._act("목록 비우기", self.clear_pages)
         tb.addAction(self.act_clear)
         tb.addSeparator()
+        self.act_scan = self._act("박스 찾기", lambda: self.start_scan(all_pages=True), "Ctrl+D")
+        self.act_scan.setToolTip(
+            "1단계 · 박스 찾기 (Ctrl+D)\nPC의 감지 모델로 대사 위치만 찾습니다 (API 사용 안 함).\n"
+            "박스가 없는 페이지 전체 대상 · ▾ 메뉴에서 현재 페이지만"
+        )
+        self.act_scan_one = self._act("현재 페이지만 박스 찾기", lambda: self.start_scan(all_pages=False))
+        self.act_box_tr = self._act("박스 기준 번역", lambda: self.start_box_translate(all_pages=True), "Ctrl+Shift+F5")
+        self.act_box_tr.setToolTip(
+            "2단계 · 박스 기준 번역 (Ctrl+Shift+F5)\n박스 위치는 그대로 두고 Gemini로 번역만 받습니다.\n"
+            "'박스 확인' 상태 페이지 전체 대상 · ▾ 메뉴에서 현재 페이지만"
+        )
+        self.act_box_tr_one = self._act("현재 페이지만 박스 기준 번역", lambda: self.start_box_translate(all_pages=False))
+        tb.addAction(self.act_scan)
+        tb.addAction(self.act_box_tr)
+        for act, sub in ((self.act_scan, self.act_scan_one), (self.act_box_tr, self.act_box_tr_one)):
+            w = tb.widgetForAction(act)
+            if isinstance(w, QToolButton):
+                menu = QMenu(w)
+                menu.addAction(sub)
+                w.setMenu(menu)
+                w.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        tb.addSeparator()
         self.act_all = self._act("전체 번역", lambda: self.start_translate(all_pages=True), "F5")
         self.act_one = self._act("현재 페이지 번역", lambda: self.start_translate(all_pages=False), "Ctrl+T")
         self.act_stop = self._act("중지", self.stop_translate)
@@ -1112,6 +1180,8 @@ class MainWindow(QMainWindow):
             self.act_edit: sp.SP_FileDialogDetailedView,
             self.act_boxes: sp.SP_BrowserReload,
             self.act_export: sp.SP_DialogSaveButton,
+            self.act_scan: sp.SP_FileDialogContentsView,
+            self.act_box_tr: sp.SP_DialogApplyButton,
         }
         for a, ic in icons.items():
             a.setIcon(self.style().standardIcon(ic))
@@ -1267,7 +1337,7 @@ class MainWindow(QMainWindow):
         form.addRow("읽기 방향", self.cb_dir)
         self.cb_detector = QComboBox()
         self.cb_detector.addItem("Gemini가 찾기 (설치 불필요)", "gemini")
-        self.cb_detector.addItem(f"로컬 감지 모델 (더 정확 · {models.MODELS['detector']['size_mb']}MB)", "local")
+        self.cb_detector.addItem(f"로컬 감지 모델 (더 정확 · {sum(models.MODELS[k]['size_mb'] for k in models.LOCAL_DETECTOR_KEYS)}MB)", "local")
         self.cb_detector.setToolTip(
             "로컬 감지 모델: 글자 위치와 글자 픽셀을 PC에서 정확히 찾고, Gemini는 번호 붙은 박스를 보고 번역만 함\n"
             "→ 박스 어긋남이 줄고 원문이 더 깔끔하게 지워짐. 텍스트만 모드에서도 그림 위 글자를 찾음"
@@ -1477,7 +1547,7 @@ class MainWindow(QMainWindow):
         self.chk_context.setChecked(s.value("use_context", True, type=bool))
         self.chk_names.setChecked(s.value("collect_names", True, type=bool))
         det = s.value("detector", "gemini")
-        if det == "local" and not models.is_available("detector"):
+        if det == "local" and not models.any_local_detector():
             det = "gemini"
         self.cb_detector.setCurrentIndex(max(0, self.cb_detector.findData(det)))
         self.chk_lama.blockSignals(True)
@@ -1583,7 +1653,7 @@ class MainWindow(QMainWindow):
                 {
                     "path": rel(p.path),
                     "abs_path": p.path,
-                    "status": p.status if p.status in (Page.DONE, Page.FAILED) else Page.WAIT,
+                    "status": p.status if p.status in (Page.DONE, Page.FAILED, Page.SCANNED) else Page.WAIT,
                     "error": p.error,
                     "regions": [r.to_dict() for r in p.regions],
                     "text_mask": p.encoded_mask(),
@@ -1676,7 +1746,7 @@ class MainWindow(QMainWindow):
                     self.cb_thinking.setCurrentIndex(idx)
             if "detector" in ps:
                 det = ps["detector"]
-                if det == "local" and not models.is_available("detector"):
+                if det == "local" and not models.any_local_detector():
                     det = "gemini"
                 idx = self.cb_detector.findData(det)
                 if idx >= 0:
@@ -1929,14 +1999,14 @@ class MainWindow(QMainWindow):
     def _update_list_item(self, idx: int):
         page = self.pages[idx]
         item = self.page_list.item(idx)
-        mark = {Page.WAIT: "○", Page.RUNNING: "…", Page.DONE: "✓", Page.FAILED: "✗"}.get(page.status, "○")
+        mark = {Page.WAIT: "○", Page.RUNNING: "…", Page.DONE: "✓", Page.FAILED: "✗", Page.SCANNED: "□"}.get(page.status, "○")
         extra = f" · {len(page.regions)}개" if page.regions else ""
         n_warn = sum(1 for r in page.regions if r.warn)
         if n_warn:
             extra += f" · ⚠{n_warn}"
         item.setText(f"{idx + 1}. {page.name}\n{mark} {page.status}{extra}")
         item.setToolTip(page.error or page.path)
-        color = {Page.DONE: QColor(40, 150, 70), Page.FAILED: QColor(200, 50, 50)}.get(page.status)
+        color = {Page.DONE: QColor(40, 150, 70), Page.FAILED: QColor(200, 50, 50), Page.SCANNED: QColor(47, 111, 223)}.get(page.status)
         item.setForeground(color if color else self.palette().text().color())
 
     def select_page(self, row: int):
@@ -2051,8 +2121,8 @@ class MainWindow(QMainWindow):
             self._render_pending = None
             self.view.set_image(None)
             return
-        if self.act_edit.isChecked():
-            # 편집 중에는 원문 위치가 보이도록 원본 위에 박스 표시
+        if self.act_edit.isChecked() or page.status == Page.SCANNED:
+            # 편집 중·1차 스캔 직후에는 원문 위치가 보이도록 원본 위에 박스 표시
             if page._image is not None:
                 self.view.set_image(page._image, keep_view=keep_view)
                 self.view.show_boxes(page.regions, self._selected_row())
@@ -2404,6 +2474,48 @@ class MainWindow(QMainWindow):
             text = self.ed_auto.toPlainText().rstrip()
             self.ed_auto.setPlainText((text + "\n" if text else "") + "\n".join(dict.fromkeys(new)))
 
+    def start_scan(self, all_pages: bool):
+        """[1차 스캔] 로컬 감지 모델로 박스만 찾는다. 이후 박스를 고치고 [박스 기준 번역]"""
+        if self._busy() or not self.pages:
+            return
+        if all_pages:
+            indices = [i for i, p in enumerate(self.pages) if not p.regions] or list(range(len(self.pages)))
+        else:
+            indices = [self.current] if self.current >= 0 else []
+        if not indices:
+            return
+        if any(self.pages[i].regions for i in indices) and QMessageBox.question(
+            self, "박스 다시 찾기", "이미 박스/번역이 있는 페이지는 새로 찾은 박스로 바뀝니다 (실행 취소 가능). 계속할까요?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        if not models.local_detector_ready():
+            if models.onnx_ok():
+                QMessageBox.information(self, "감지 모델 필요", "박스 찾기는 PC에서 도는 감지 모델을 사용합니다. 먼저 모델을 받습니다.")
+            self.download_models(models.missing_local_detector())
+            return
+        self._save_settings()
+        opts = {"task": "scan", "rtl": self.cb_dir.currentData() != "ltr", "workers": 1, "auto_glossary": {}, "use_context": False}
+        self._run_worker(indices, opts)
+
+    def start_box_translate(self, all_pages: bool):
+        """[박스 기준 번역] 지금 있는 박스 위치는 그대로 두고 번역만 받는다."""
+        if self._busy():
+            return
+        if all_pages:
+            indices = [i for i, p in enumerate(self.pages) if p.regions and p.status == Page.SCANNED]
+            if not indices:
+                indices = [i for i, p in enumerate(self.pages) if p.regions]
+                if indices and QMessageBox.question(
+                    self, "박스 기준 번역", "박스 확인 상태인 페이지가 없습니다. 박스가 있는 모든 페이지를 다시 번역할까요?"
+                ) != QMessageBox.StandardButton.Yes:
+                    return
+        else:
+            indices = [self.current] if self.page() and self.page().regions else []
+        if not indices:
+            QMessageBox.information(self, "박스 기준 번역", "번역할 박스가 없습니다. 먼저 [박스 찾기]를 하거나 박스 편집(B)으로 박스를 그리세요.")
+            return
+        self._start_translate_task(indices, "boxes")
+
     def start_translate(self, all_pages: bool):
         if self._busy():
             return
@@ -2420,6 +2532,9 @@ class MainWindow(QMainWindow):
             self, "다시 번역", "이미 박스/번역이 있는 페이지는 새 결과로 덮어씁니다. 계속할까요?"
         ) != QMessageBox.StandardButton.Yes:
             return
+        self._start_translate_task(indices, "translate")
+
+    def _start_translate_task(self, indices: list[int], task: str):
         key = self._api_key()
         if not key:
             return
@@ -2440,10 +2555,16 @@ class MainWindow(QMainWindow):
             "detector": self.cb_detector.currentData() or "gemini",
             "use_lama": self.chk_lama.isChecked(),
             "workers": self.sp_workers.value(),
+            "task": task,
         }
-        if opts["detector"] == "local" and not models.is_available("detector"):
-            self.download_models(["detector"])
+        if task == "translate" and opts["detector"] == "local" and not models.local_detector_ready():
+            self.download_models(models.missing_local_detector())
             return
+        self._run_worker(indices, opts)
+
+    def _run_worker(self, indices: list[int], opts: dict):
+        self._task = opts.get("task", "translate")
+        self._skipped_boxes = 0
         self.worker = TranslateWorker(self.pages, indices, opts)
         self.worker.page_started.connect(self.on_page_started)
         self.worker.page_done.connect(self.on_page_done)
@@ -2467,13 +2588,17 @@ class MainWindow(QMainWindow):
     def on_page_started(self, idx: int):
         self.pages[idx].status = Page.RUNNING
         self._update_list_item(idx)
-        self.statusBar().showMessage(f"번역 중: {self.pages[idx].name}")
+        verb = "박스 찾는 중" if getattr(self, "_task", "") == "scan" else "번역 중"
+        self.statusBar().showMessage(f"{verb}: {self.pages[idx].name}")
 
     def on_page_done(self, idx: int, result, regions, extra):
         page = self.pages[idx]
         if page.regions:
             self._push_undo(page)
-        page.result, page.regions, page.status, page.error = result, regions, Page.DONE, ""
+        scanned = bool(extra.get("scanned"))
+        page.result, page.regions, page.error = result, regions, ""
+        page.status = Page.SCANNED if scanned else Page.DONE
+        self._skipped_boxes += int(extra.get("skipped") or 0)
         page.text_mask = extra.get("mask")
         page.cache = extra.get("cache") or {}
         self._merge_names(extra.get("names"))
@@ -2504,7 +2629,16 @@ class MainWindow(QMainWindow):
                 p.status = Page.WAIT
                 self._update_list_item(i)
         self.progress.hide()
-        msg = f"번역 완료: 성공 {self._done_count}장"
+        task = getattr(self, "_task", "translate")
+        if task == "scan":
+            msg = (
+                f"박스 찾기 완료: {self._done_count}장 → 대사 박스를 확인·수정(B)한 뒤 [박스 기준 번역]. "
+                "효과음 번역이 꺼져 있으면 효과음 박스는 번역 때 자동으로 빠집니다"
+            )
+        else:
+            msg = f"번역 완료: 성공 {self._done_count}장"
+            if getattr(self, "_skipped_boxes", 0):
+                msg += f" (번역할 글자가 없어 뺀 박스 {self._skipped_boxes}개)"
         if self._fail_count:
             msg += f", 실패 {self._fail_count}장 (목록에서 마우스를 올리면 오류 내용)"
         self.statusBar().showMessage(msg)
@@ -2512,8 +2646,8 @@ class MainWindow(QMainWindow):
 
     # ===== 로컬 모델 ========================================================
     def on_detector_changed(self, *_):
-        if self.cb_detector.currentData() == "local" and not models.is_available("detector"):
-            if not self.download_models(["detector"]):
+        if self.cb_detector.currentData() == "local" and not models.local_detector_ready():
+            if not self.download_models(models.missing_local_detector()) and not models.any_local_detector():
                 self.cb_detector.setCurrentIndex(self.cb_detector.findData("gemini"))
 
     def on_device_changed(self, *_):
@@ -2567,7 +2701,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _after_download(self):
-        if self.cb_detector.currentData() == "local" and not models.is_available("detector"):
+        if self.cb_detector.currentData() == "local" and not models.any_local_detector():
             self.cb_detector.setCurrentIndex(self.cb_detector.findData("gemini"))
         if self.chk_lama.isChecked() and not models.is_available("lama"):
             self.chk_lama.blockSignals(True)
@@ -2729,6 +2863,10 @@ class MainWindow(QMainWindow):
         self.act_add.setEnabled(not busy)
         self.act_folder.setEnabled(not busy)
         self.act_all.setEnabled(has and not busy)
+        self.act_scan.setEnabled(has and not busy)
+        self.act_scan_one.setEnabled(self.current >= 0 and not busy)
+        self.act_box_tr.setEnabled(not busy and any(p.regions for p in self.pages))
+        self.act_box_tr_one.setEnabled(not busy and bool(cur_page and cur_page.regions))
         self.act_one.setEnabled(self.current >= 0 and not busy)
         self.act_stop.setEnabled(bool(self.worker and self.worker.isRunning()))
         self.act_clear.setEnabled(has and not busy)
@@ -2772,7 +2910,7 @@ QTabBar::tab:selected { font-weight: bold; }
 QListWidget { border: none; }
 QListWidget::item { padding: 4px; border-radius: 6px; }
 QListWidget::item:selected { background: rgba(47, 111, 223, 0.35); color: palette(text); }
-QTableWidget { border: 1px solid palette(mid); border-radius: 4px; }
+QTableWidget { border: 1px solid palette(mid); border-radius: 4px; alternate-background-color: rgba(127, 127, 127, 0.10); }
 QHeaderView::section { padding: 4px 6px; border: none; border-bottom: 1px solid palette(mid); background: palette(button); color: palette(button-text); font-weight: bold; }
 """
 
