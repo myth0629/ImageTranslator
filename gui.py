@@ -1302,7 +1302,8 @@ def encode_export(img: Image.Image, src_format: str, image_format: str = "source
         img.convert("RGB").save(buf, "JPEG", quality=95, subsampling=0, optimize=True)
         return buf.getvalue(), ".jpg"
     if image_format == "source" and src_format == "WEBP":
-        img.convert("RGB").save(buf, "WEBP", quality=95)
+        # method 0: 기본 4보다 약 3배 빠르고 화질은 비슷하며 파일은 10% 정도 큼
+        img.convert("RGB").save(buf, "WEBP", quality=95, method=0)
         return buf.getvalue(), ".webp"
     # 압축 단계 3: 기본 6보다 저장이 약 40% 빠르고 파일은 5% 정도만 큼
     img.save(buf, "PNG", compress_level=3)
