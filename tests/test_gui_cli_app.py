@@ -301,22 +301,27 @@ class TestGUI(unittest.TestCase):
             self.assertEqual(self.win.ed_font_sfx.text(), "C:/fonts/sfx.ttf")
             self.assertEqual(self.win.cb_device.currentData(), "cpu")
 
-            # Verify .mtproj round-trip preserves font_map fields and thinking_level
+            # Verify .mtproj round-trip preserves font_map fields, thinking_level, and service_tier
             self.win.cb_thinking.setCurrentIndex(self.win.cb_thinking.findData("minimal"))
+            self.win.cb_tier.setCurrentIndex(self.win.cb_tier.findData("flex"))
             self.win._save_settings()
             self.win.cb_thinking.setCurrentIndex(self.win.cb_thinking.findData("high"))
+            self.win.cb_tier.setCurrentIndex(self.win.cb_tier.findData("standard"))
             self.win._load_settings()
             self.assertEqual(self.win.cb_thinking.currentData(), "minimal")
+            self.assertEqual(self.win.cb_tier.currentData(), "flex")
             proj = self.td / "fonts.mtproj"
             self.win.project_path = str(proj)
             self.assertTrue(self.win.save_project())
             self.win.ed_font_narration.clear()
             self.win.ed_font_sfx.clear()
             self.win.cb_thinking.setCurrentIndex(self.win.cb_thinking.findData("high"))
+            self.win.cb_tier.setCurrentIndex(self.win.cb_tier.findData("standard"))
             self.win.open_project(str(proj))
             self.assertEqual(self.win.ed_font_narration.text(), "C:/fonts/narr.ttf")
             self.assertEqual(self.win.ed_font_sfx.text(), "C:/fonts/sfx.ttf")
             self.assertEqual(self.win.cb_thinking.currentData(), "minimal")
+            self.assertEqual(self.win.cb_tier.currentData(), "flex")
         finally:
             models.set_device(orig_dev)
 
@@ -347,6 +352,7 @@ class TestCLI(unittest.TestCase):
         self.assertIn("--font-sfx", r.stdout)
         self.assertIn("--device", r.stdout)
         self.assertIn("--thinking-level", r.stdout)
+        self.assertIn("--service-tier", r.stdout)
 
         rr = subprocess.run(
             [sys.executable, "cli.py", "render", "--help"],
@@ -395,6 +401,7 @@ class TestCLI(unittest.TestCase):
                 lama=False,
                 device="auto",
                 thinking_level="low",
+                service_tier="standard",
                 direction="ltr",
                 workers=1,
                 skip_existing=True,

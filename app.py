@@ -17,6 +17,7 @@ from core import (
     DEFAULT_MODEL,
     MODEL_CHOICES,
     MODES,
+    SERVICE_TIERS,
     THINKING_LEVELS,
     Region,
     build_context,
@@ -79,6 +80,7 @@ def run(
     lama=False,
     direction="rtl",
     thinking_level="auto",
+    service_tier="standard",
     progress=gr.Progress(),
 ):
     if not files:
@@ -121,6 +123,7 @@ def run(
                 mask_out=masks,
                 rtl=(direction == "rtl"),
                 thinking_level=thinking_level,
+                service_tier=service_tier,
             )
         except Exception as e:
             raise gr.Error(f"{Path(path).name} 처리 실패: {e}")
@@ -190,6 +193,11 @@ with gr.Blocks(title="만화 자동 번역기") as demo:
                 value="low",
                 label="사고 강도 (비용·속도)",
             )
+            service_tier = gr.Dropdown(
+                [(v, k) for k, v in SERVICE_TIERS.items()],
+                value="standard",
+                label="요금 티어",
+            )
             glossary = gr.Textbox(
                 label="용어집 / 작품 정보 (선택)",
                 lines=4,
@@ -215,7 +223,7 @@ with gr.Blocks(title="만화 자동 번역기") as demo:
 
     run_btn.click(
         run,
-        [files, api_key, model, glossary, sfx, mode, detector, lama, direction, thinking_level],
+        [files, api_key, model, glossary, sfx, mode, detector, lama, direction, thinking_level, service_tier],
         [gallery, table, download, pages_state],
     )
     rerender_btn.click(rerender, [table, pages_state, lama], [gallery, download, pages_state])
