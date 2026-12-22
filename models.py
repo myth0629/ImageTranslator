@@ -3,12 +3,13 @@
 
 - 말풍선 감지: comic-text-and-bubble-detector (RT-DETR-v2) → 대사 위치 박스 (주력)
 - 텍스트 감지: comic-text-detector  → 글자 픽셀 마스크 + 그림 위 글자(효과음) 보충 박스
-- 인페인팅  : LaMa                    → 그림 위 글자를 지운 자리를 자연스럽게 복원
+- 인페인팅  : 만화용 LaMa (AnimeMangaInpainting) → 그림 위 글자를 지운 자리를 자연스럽게 복원
 
 모델 파일은 처음 쓸 때 models 폴더로 자동 다운로드된다.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import threading
@@ -34,10 +35,13 @@ MODELS = {
         "label": "텍스트 감지 모델 (comic-text-detector)",
     },
     "lama": {
-        "file": "lama_fp32.onnx",
-        "url": "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
-        "size_mb": 208,
-        "label": "LaMa 인페인팅 모델",
+        # dreMaz/AnimeMangaInpainting(만화·애니 30만 장으로 추가 학습한 LaMa)을
+        # DirectML에서도 돌아가게 변환한 것 (tools/convert_lama.py)
+        "file": "lama-manga-dml.onnx",
+        "url": "https://github.com/myth0629/ImageTranslator/releases/download/models-1/lama-manga-dml.onnx",
+        "size_mb": 210,
+        "label": "만화용 LaMa 인페인팅 모델",
+        "old_file": "lama_fp32.onnx",  # v0.10.0까지 쓰던 범용 LaMa. 새 모델을 받기 전까지 계속 사용
     },
 }
 
@@ -53,6 +57,20 @@ def model_path(key: str) -> Path:
     return model_dir() / MODELS[key]["file"]
 
 
+def installed_path(key: str) -> Path:
+    """실제로 쓸 모델 파일. 새 파일이 아직 없으면 예전 버전 파일을 쓴다"""
+    p = model_path(key)
+    old = MODELS[key].get("old_file")
+    if old and not p.is_file() and p.with_name(old).is_file():
+        return p.with_name(old)
+    return p
+
+
+def is_outdated(key: str) -> bool:
+    """예전 버전 모델만 받아져 있는지"""
+    return installed_path(key) != model_path(key)
+
+
 def onnx_ok() -> bool:
     try:
         import onnxruntime  # noqa: F401
@@ -63,7 +81,7 @@ def onnx_ok() -> bool:
 
 
 def is_available(key: str) -> bool:
-    return onnx_ok() and model_path(key).is_file()
+    return onnx_ok() and installed_path(key).is_file()
 
 
 # '로컬 감지 모델' 선택 시 필요한 모델들
@@ -112,6 +130,13 @@ def download(
         if tmp.stat().st_size < 1_000_000:
             raise RuntimeError("다운로드한 파일이 너무 작습니다. 네트워크 상태를 확인하세요.")
         tmp.replace(dst)
+        with _session_lock:
+            _sessions.pop(key, None)  # 예전 모델로 만든 세션이 남지 않게
+        if info.get("old_file"):
+            try:
+                dst.with_name(info["old_file"]).unlink(missing_ok=True)
+            except OSError:
+                pass
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
@@ -127,7 +152,7 @@ def ensure(
     if not onnx_ok():
         raise RuntimeError("onnxruntime 이 설치되어 있지 않습니다: pip install onnxruntime")
     with _download_lock:
-        p = model_path(key)
+        p = installed_path(key)
         return p if p.is_file() else download(key, progress, stop_event)
 
 
@@ -153,6 +178,8 @@ def decode_mask(data: Optional[str]) -> Optional[np.ndarray]:
 _sessions: dict[str, object] = {}
 _session_lock = threading.Lock()
 _run_locks: dict[str, threading.Lock] = {k: threading.Lock() for k in MODELS}
+# DirectML은 서로 다른 모델이라도 동시에 실행하면 프로세스가 죽는다 → GPU 작업은 한 번에 하나만
+_dml_lock = threading.Lock()
 _download_lock = threading.Lock()
 _device_mode: str = "auto"  # "auto" | "gpu" | "cpu"
 
@@ -203,48 +230,62 @@ def _session(key: str, force_cpu: bool = False):
         return _session_unlocked(key, force_cpu=force_cpu)
 
 
+def _session_options(ort):
+    """CPU를 덜 쓰는 실행 옵션. 스레드를 4개보다 늘려도 거의 빨라지지 않고 CPU만 더 쓰며,
+    스핀(할 일이 없어도 스레드가 계속 도는 것)을 끄면 속도는 거의 같고 낭비가 크게 준다"""
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+    so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    so.log_severity_level = 3  # 오류만 출력 (모델을 읽을 때 나오는 무해한 경고 숨김)
+    return so
+
+
 def _session_unlocked(key: str, force_cpu: bool = False):
     if force_cpu:
         _sessions.pop(key, None)
     if key not in _sessions:
         if not onnx_ok():
             raise RuntimeError("onnxruntime 이 설치되어 있지 않습니다: pip install onnxruntime")
-        if not model_path(key).is_file():
+        path = installed_path(key)
+        if not path.is_file():
             raise RuntimeError(f"{MODELS[key]['label']} 파일이 없습니다. 먼저 다운로드하세요.")
         import onnxruntime as ort
 
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = max(1, (os.cpu_count() or 2) - 1)
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so = _session_options(ort)
         if force_cpu or _device_mode == "cpu":
             providers = ["CPUExecutionProvider"]
         else:
             gpu = available_gpu_providers()
+            if is_outdated(key):  # 예전 LaMa는 DirectML에서 늘 실패하므로 처음부터 CPU로 실행
+                gpu = [p for p in gpu if p != "DmlExecutionProvider"]
             providers = gpu + ["CPUExecutionProvider"]
         if "DmlExecutionProvider" in providers:
             so.enable_mem_pattern = False
             so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         try:
-            _sessions[key] = ort.InferenceSession(str(model_path(key)), so, providers=providers)
+            with _dml_lock if "DmlExecutionProvider" in providers else contextlib.nullcontext():
+                _sessions[key] = ort.InferenceSession(str(path), so, providers=providers)
         except Exception as e:
             if providers == ["CPUExecutionProvider"]:
                 raise
             print(f"{MODELS[key]['label']} GPU 초기화 실패, CPU로 대체: {e}")
-            so_cpu = ort.SessionOptions()
-            so_cpu.intra_op_num_threads = max(1, (os.cpu_count() or 2) - 1)
-            so_cpu.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            _sessions[key] = ort.InferenceSession(str(model_path(key)), so_cpu, providers=["CPUExecutionProvider"])
+            _sessions[key] = ort.InferenceSession(str(path), _session_options(ort), providers=["CPUExecutionProvider"])
     return _sessions[key]
+
+
+def _providers(sess) -> list[str]:
+    return list(sess.get_providers()) if hasattr(sess, "get_providers") else []
 
 
 def _run_with_fallback(key: str, feed: dict):
     """GPU 추론 실패 시 CPU 세션으로 재초기화 후 1회 재시도한다."""
     sess = _session(key)
     try:
-        with _run_locks[key]:
+        with _dml_lock if "DmlExecutionProvider" in _providers(sess) else _run_locks[key]:
             return sess.run(None, feed)
     except Exception as e:
-        active = list(sess.get_providers()) if hasattr(sess, "get_providers") else []
+        active = _providers(sess)
         using_gpu = any(p != "CPUExecutionProvider" for p in active)
         if not using_gpu:
             raise

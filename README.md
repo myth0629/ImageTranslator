@@ -140,10 +140,10 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 | 옵션 | 모델 | 효과 |
 |---|---|---|
 | **위치 찾기 → 로컬 감지 모델** | comic-text-and-bubble-detector (44MB) + comic-text-detector (95MB) | 글자 위치·글자 픽셀을 PC에서 정확히 찾음 → 박스 어긋남 감소, 원문이 더 깔끔하게 지워짐. Gemini는 번호 붙은 박스를 페이지째 보고 **번역만** 함(문맥 유지). 텍스트만 모드에서도 그림 위 글자까지 찾음 |
-| **LaMa로 그림 위 글자 지우기** | LaMa (208MB) | 효과음·그림 위 글자를 지운 자리를 스크린톤·배경까지 자연스럽게 복원. 말풍선은 기존처럼 배경색 채움 |
+| **LaMa로 그림 위 글자 지우기** | [만화용 LaMa](https://huggingface.co/mayocream/lama-manga-onnx) (210MB) | 효과음·그림 위 글자를 지운 자리를 스크린톤·배경까지 자연스럽게 복원. 말풍선은 기존처럼 배경색 채움 |
 
-- CPU로 동작하며 한 페이지에 몇 초 걸립니다 (PC 성능에 따라 다름). LaMa는 번역문만 고칠 때는 다시 돌지 않아요.
-- 그래픽카드를 쓰려면 `pip uninstall onnxruntime` 후 `pip install onnxruntime-directml` (Windows) — 또는 `pip install -r requirements-gpu.txt`. **GitHub Releases 배포 EXE/설치 파일은 DirectML GPU 가속이 기본 포함**되며, GPU 미지원·오류 시 자동으로 CPU로 전환됩니다.
+- 그래픽카드가 없으면 CPU로 동작하며 한 페이지에 몇 초 걸립니다 (PC 성능에 따라 다름). LaMa는 번역문만 고칠 때는 다시 돌지 않아요.
+- 그래픽카드를 쓰려면 `pip uninstall onnxruntime` 후 `pip install onnxruntime-directml` (Windows) — 또는 `pip install -r requirements-gpu.txt`. **GitHub Releases 배포 EXE/설치 파일은 DirectML GPU 가속이 기본 포함**되며, GPU 미지원·오류 시 자동으로 CPU로 전환됩니다. 감지 모델과 LaMa 모두 GPU로 돕니다.
 - **설정** 탭의 **가속 장치**(명령줄은 `--device auto|gpu|cpu`)에서 수동으로 CPU만 쓰도록 바꿀 수 있습니다.
 - 감지 모델 마스크는 프로젝트 파일에 함께 저장되어, 다시 열어도 그대로 사용
 
@@ -198,6 +198,7 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 | `gui.py` | 데스크톱 GUI (PySide6) |
 | `app.py` | Gradio 웹 UI (선택) |
 | `cli.py` | 명령줄 (일괄 처리, JSON으로 다시 그리기) |
+| `tools/convert_lama.py` | 만화용 LaMa를 DirectML(GPU)용으로 변환 (배포용 모델 제작) |
 | `installer/ImageTranslator.iss` | Windows 설치 파일 스크립트 (Inno Setup 6) |
 | `.github/workflows/` | GitHub Actions CI 테스트 및 태그 릴리스 자동화 |
 

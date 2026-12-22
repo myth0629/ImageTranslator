@@ -210,7 +210,7 @@ with gr.Blocks(title="만화 자동 번역기") as demo:
                 label="읽기 방향",
             )
             detector = gr.Dropdown([("Gemini가 찾기", "gemini"), ("로컬 감지 모델 (정확, 95MB)", "local")], value="gemini", label="위치 찾기")
-            lama = gr.Checkbox(label="LaMa로 그림 위 글자 지우기 (208MB)", value=False)
+            lama = gr.Checkbox(label="LaMa로 그림 위 글자 지우기 (210MB)", value=False)
             sfx = gr.Checkbox(label="효과음(그림 위 글자)도 번역", value=False)
             run_btn = gr.Button("번역 시작", variant="primary")
         with gr.Column(scale=2):

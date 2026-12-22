@@ -29,6 +29,67 @@ class TestModels(unittest.TestCase):
         self.assertIsNone(models.encode_mask(None))
         self.assertIsNone(models.decode_mask(None))
 
+    def test_old_lama_used_until_new_one_downloaded(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(models, "model_dir", return_value=Path(td)), \
+                mock.patch.object(models, "onnx_ok", return_value=True):
+            old, new = Path(td) / "lama_fp32.onnx", Path(td) / models.MODELS["lama"]["file"]
+            self.assertFalse(models.is_available("lama"))
+            self.assertFalse(models.is_outdated("lama"))
+            old.write_bytes(b"old")
+            self.assertTrue(models.is_available("lama"))
+            self.assertTrue(models.is_outdated("lama"))
+            self.assertEqual(models.installed_path("lama"), old)
+
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.headers = {}
+            with mock.patch("urllib.request.urlopen", return_value=resp):
+                resp.read.side_effect = [b"x" * 10, b""]  # 실패하면 예전 모델은 그대로
+                with self.assertRaises(RuntimeError):
+                    models.download("lama")
+                self.assertTrue(old.is_file())
+                resp.read.side_effect = [b"x" * 1_000_001, b""]
+                models.download("lama")
+            self.assertEqual([p.name for p in Path(td).iterdir()], [new.name])
+            self.assertFalse(models.is_outdated("lama"))
+
+    def test_only_old_lama_skips_directml_and_threads_limited(self):
+        import onnxruntime as ort
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(models, "model_dir", return_value=Path(td)), \
+                mock.patch.object(models, "available_gpu_providers", return_value=["DmlExecutionProvider"]), \
+                mock.patch.object(models, "_sessions", {}), mock.patch.object(ort, "InferenceSession") as sess:
+            (Path(td) / "lama_fp32.onnx").write_bytes(b"x")
+            models._session("lama")
+            models._sessions.clear()
+            models.model_path("lama").write_bytes(b"x")
+            models._session("lama")
+            old, new = sess.call_args_list
+            self.assertEqual(old.kwargs["providers"], ["CPUExecutionProvider"])
+            self.assertEqual(new.kwargs["providers"][0], "DmlExecutionProvider")
+            self.assertLessEqual(new.args[1].intra_op_num_threads, 4)
+
+    def test_directml_models_never_run_at_the_same_time(self):
+        import time
+
+        running, peak = [], []
+
+        class Sess:
+            def get_providers(self):
+                return ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+            def run(self, *_):
+                running.append(1)
+                peak.append(len(running))
+                time.sleep(0.02)
+                running.pop()
+
+        with mock.patch.object(models, "_session", return_value=Sess()):
+            ts = [threading.Thread(target=models._run_with_fallback, args=(k, {})) for k in ("detector", "bubble_detector") * 3]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+        self.assertEqual(peak, [1] * 6)
+
     def test_locks_exist(self):
         self.assertIn("detector", models._run_locks)
         self.assertIn("lama", models._run_locks)

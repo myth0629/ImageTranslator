@@ -1643,6 +1643,7 @@ class MainWindow(QMainWindow):
         self._updating_detail = False
         self._detail_undo_row = -1
         self._page_filter = "all"
+        self._lama_update_asked = False
         self._theme = "dark"
         self._tb_actions: list[tuple[QAction, str, str]] = []
         self._themed_buttons: list[tuple[QPushButton, str, str]] = []
@@ -4110,6 +4111,10 @@ class MainWindow(QMainWindow):
         key = self._api_key()
         if not key:
             return
+        if self.chk_lama.isChecked() and models.is_outdated("lama") and not self._lama_update_asked:
+            self._lama_update_asked = True  # 거절하면 이번 실행에서는 예전 모델을 계속 사용
+            if self.download_models(["lama"]):
+                return
         self._save_settings()
         opts = {
             "api_key": key,
@@ -4254,7 +4259,7 @@ class MainWindow(QMainWindow):
         if not models.onnx_ok():
             QMessageBox.warning(self, "onnxruntime 필요", "명령 프롬프트에서 다음을 실행한 뒤 다시 시작하세요:\n\npip install onnxruntime")
             return False
-        keys = [k for k in keys if force or not models.is_available(k)]
+        keys = [k for k in keys if force or not models.is_available(k) or models.is_outdated(k)]
         if not keys or self._busy():
             return False
         names = "\n".join(f"· {models.MODELS[k]['label']} ({models.MODELS[k]['size_mb']}MB)" for k in keys)
