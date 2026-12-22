@@ -519,6 +519,41 @@ class TestProTypesetAndCleaning(unittest.TestCase):
         cleaned = core.clean_text(img, [reg])
         self.assertEqual(int(cleaned[:126].min()), 255)
 
+    def test_joined_bubble_text_borrows_free_space_without_overlap(self):
+        # 붙은 말풍선 두 개: 왼쪽 아래 대사는 절반으로 나눈 폭에 막혀 작아진다
+        img = np.full((620, 430, 3), 255, np.uint8)
+        parts = (((230, 160), (90, 170)), ((150, 330), (80, 150)))
+        for grow, color in ((3, (0, 0, 0)), (0, (255, 255, 255))):
+            for center, (ax, ay) in parts:
+                cv2.ellipse(img, center, (ax + grow, ay + grow), 0, 0, 360, color, -1)
+        regs = [
+            core.Region(215, 60, 285, 280, "a", "에이스케의 이상적인 신붓감은,", "bubble", glyph_size=26),
+            core.Region(105, 240, 175, 430, "b", "어떤 사람일까?", "bubble", glyph_size=26),
+        ]
+
+        def draw(rs, borrow):
+            calls = []
+            with mock.patch.object(core, "_draw_styled_text", side_effect=lambda *a: calls.append((a[3], a[4].size))):
+                if borrow:
+                    core.typeset(img, rs, self.font_path)
+                else:
+                    with mock.patch.object(core, "_borrow_space"):
+                        core.typeset(img, rs, self.font_path)
+            return dict(calls)
+
+        self.assertGreater(draw(regs, True)["사람일까?"], draw(regs, False)["사람일까?"])
+
+        # 두 대사를 따로 그린 픽셀이 서로 겹치지 않고 말풍선 밖으로도 나가지 않는다
+        real, inks = core._draw_styled_text, []
+        for keep in (("에이스케의", "이상적인", "신붓감은,"), ("어떤", "사람일까?")):
+            only = lambda *a, k=keep: real(*a) if a[3] in k else None
+            with mock.patch.object(core, "_draw_styled_text", side_effect=only):
+                out = np.asarray(core.typeset(img, regs, self.font_path))
+            inks.append((out != img[:, :, ::-1]).any(axis=2))
+        self.assertTrue(inks[0].any() and inks[1].any())
+        self.assertFalse((inks[0] & inks[1]).any())
+        self.assertTrue((img[inks[0] | inks[1]] == 255).all())
+
     def test_page_level_font_size_normalization(self):
         seen_max_sizes = []
         orig_fit = core._fit_with_scale

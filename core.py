@@ -1542,12 +1542,20 @@ def _bubble_area(clean_gray: np.ndarray, r: Region, others: Optional[list] = Non
 # ---- 말풍선 모양에 맞춘 식자 -------------------------------------------------
 
 
-def _bubble_lobe(clean_gray: np.ndarray, r: Region, others: Optional[list] = None):
+def _bubble_lobe(
+    clean_gray: np.ndarray,
+    r: Region,
+    others: Optional[list] = None,
+    borrow: float = 0.0,
+    avoid: Optional[list] = None,
+):
     """글이 들어갈 말풍선 내부를 '모양 그대로' 마스크로 구한다.
 
     - 플러드필로 말풍선 내부를 찾고
     - 거리 변환 + 열림 연산으로 좁은 목(붙은 말풍선의 연결부, 테두리 틈으로 새어 나간 배경)을 끊어
       원래 글이 있던 덩어리(lobe)만 남긴다.
+    borrow/avoid: 다른 대사와 나눠 쓰는 말풍선에서 경계를 상대 쪽으로 borrow만큼 넘어가되,
+      avoid(이미 놓인 글 사각형)는 비운다. 나눠 쓰는 말풍선이 아니면 None
     반환: (lobe 마스크 uint8, 창 x오프셋, 창 y오프셋, 내부 반지름 dmax) 또는 None
     """
     if r.kind not in ("bubble", "narration"):
@@ -1585,11 +1593,11 @@ def _bubble_lobe(clean_gray: np.ndarray, r: Region, others: Optional[list] = Non
     mask[small[hlab]] = 1
 
     # 같은 말풍선(이어진 흰 영역) 안에 다른 대사가 있으면 공간을 나눠 가짐 (가까운 쪽 차지)
+    shared = False
     if others:
         own = np.ones((h, w), np.uint8)
         own[by1:by2, bx1:bx2] = 0
         oth = np.ones((h, w), np.uint8)
-        shared = False
         for ox1, oy1, ox2, oy2 in others:
             cx_, cy_ = (ox1 + ox2) // 2 - wx1, (oy1 + oy2) // 2 - wy1
             if 0 <= cx_ < w and 0 <= cy_ < h and mask[cy_, cx_]:
@@ -1598,7 +1606,11 @@ def _bubble_lobe(clean_gray: np.ndarray, r: Region, others: Optional[list] = Non
         if shared:
             d_own = cv2.distanceTransform(own, cv2.DIST_L2, 3)
             d_oth = cv2.distanceTransform(oth, cv2.DIST_L2, 3)
-            mask &= (d_own <= d_oth).astype(np.uint8)
+            mask &= (d_own <= d_oth + borrow).astype(np.uint8)
+    if borrow > 0 and not shared:
+        return None
+    for ax1, ay1, ax2, ay2 in avoid or ():
+        mask[max(0, ay1 - wy1) : max(0, ay2 - wy1), max(0, ax1 - wx1) : max(0, ax2 - wx1)] = 0
 
     dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
     dmax = float(dist[by1:by2, bx1:bx2].max())
@@ -1931,6 +1943,87 @@ def _pick_colors(r: Region, bg: float) -> tuple[tuple[int, int, int], tuple[int,
     return ((255, 255, 255), (0, 0, 0)) if bg < 110 else ((0, 0, 0), (255, 255, 255))
 
 
+def _text_rects(placed: list, ox: int, oy: int, font, stroke_w: int, scale_x: float, gap: int) -> list:
+    """배치된 줄들이 차지하는 사각형 (gap만큼 여유)"""
+    out = []
+    for line, lx, ly in placed:
+        a, b, c, d = font.getbbox(line, anchor="mm", stroke_width=stroke_w)
+        out.append(
+            (
+                int(ox + lx + a * scale_x) - gap,
+                int(oy + ly + b) - gap,
+                int(np.ceil(ox + lx + c * scale_x)) + gap,
+                int(np.ceil(oy + ly + d)) + gap,
+            )
+        )
+    return out
+
+
+def _borrow_space(
+    clean_gray: np.ndarray, regions: list[Region], shapes: dict[int, dict], boxed: dict[int, tuple], lobe_cache: Optional[dict]
+) -> None:
+    """붙은 말풍선을 나눠 쓰느라 글자가 작아진 대사를, 옆 대사가 쓰지 않는 공간까지 써서 키운다. shapes를 고친다.
+
+    boxed: 모양 인식에 실패해 사각형 안에 글을 넣은 영역 {번호: 사각형}"""
+    order = sorted((i for i, s in shapes.items() if s["size"] < s["cap"]), key=lambda i: shapes[i]["size"] / shapes[i]["cap"])
+    for idx in order:
+        r, s = regions[idx], shapes[idx]
+        reach = int(max(r.w, r.h) * 1.2) + 20  # _bubble_lobe가 보는 창 크기
+        near = [
+            i
+            for i, o in enumerate(regions)
+            if i != idx and o.x1 < r.x2 + reach and o.x2 > r.x1 - reach and o.y1 < r.y2 + reach and o.y2 > r.y1 - reach
+        ]
+        if not near:
+            continue
+        gap = max(3, int(0.35 * s["cap"]))
+        avoid: list = []
+        for i in near:
+            o = shapes.get(i)
+            if o is not None:
+                avoid += _text_rects(o["placed"], o["ox"], o["oy"], o["font"], o["stroke_w"], o["scale_x"], gap)
+            else:
+                bx1, by1, bx2, by2 = boxed.get(i, (regions[i].x1, regions[i].y1, regions[i].x2, regions[i].y2))
+                avoid.append((bx1 - 2, by1 - 2, bx2 + 2, by2 + 2))
+        others = [(o.x1, o.y1, o.x2, o.y2) for i, o in enumerate(regions) if i != idx]
+        spot = tuple(avoid)
+        if lobe_cache is not None:
+            for old in [k for k in lobe_cache if isinstance(k, tuple) and k[0] == idx and k[1] != spot]:
+                del lobe_cache[old]  # 번역을 고칠 때마다 쌓이지 않게 최근 배치 것만 둔다
+        bg = s["bg"]
+        # 많이 빌리면 글이 원래 자리에서 너무 벗어나 거부될 수 있으므로 점점 덜 빌려 본다
+        for ratio in (2.0, 1.2, 0.6):
+            borrow = ratio * s["cap"]
+            key = (idx, spot, borrow)
+            if lobe_cache is not None and key in lobe_cache:
+                relaxed = lobe_cache[key]
+            else:
+                relaxed = None
+                lobe = _bubble_lobe(clean_gray, r, others, borrow=borrow, avoid=avoid)
+                if lobe is not None:
+                    lmask, ox, oy, dmax = lobe
+                    margin = max(2, int(0.08 * dmax))
+                    relaxed = (cv2.erode(lmask, np.ones((2 * margin + 1, 2 * margin + 1), np.uint8)), ox, oy)
+                if lobe_cache is not None:
+                    lobe_cache[key] = relaxed
+            if relaxed is None:
+                continue
+            inner, ox, oy = relaxed
+            shaped = _fit_shape_with_scale(
+                r.translation,
+                s["font_path"],
+                inner,
+                max_size=s["cap"],
+                stroke_fn=lambda z, b=bg, k=r.kind: _stroke_width(z, b, k),
+            )
+            if shaped and shaped[0] > s["size"]:
+                size, placed, scale_x = shaped
+                s.update(size=size, placed=placed, scale_x=scale_x, ox=ox, oy=oy)
+                s.update(font=_font(s["font_path"], size), stroke_w=_stroke_width(size, bg, r.kind))
+            if s["size"] >= s["cap"]:
+                break
+
+
 def typeset(
     clean_bgr: np.ndarray,
     regions: list[Region],
@@ -1949,6 +2042,8 @@ def typeset(
     ]
     page_base = float(np.median(dlg_sizes)) if len(dlg_sizes) >= 2 else 0.0
 
+    shapes: dict[int, dict] = {}  # 말풍선 모양에 맞춰 놓은 글. 서로 공간을 조정한 뒤 마지막에 그린다
+    boxed: dict[int, tuple] = {}
     for idx, r in enumerate(regions):
         if r.warn:
             continue  # 원문을 지우지 않은 경고 항목(box_too_big/art_text/erase_too_wide)은 원본 그대로 유지
@@ -1996,11 +2091,10 @@ def typeset(
             )
             if shaped:
                 size, placed, scale_x = shaped
-                f = _font(r_font, size)
-                fill, stroke = _pick_colors(r, bg)
-                stroke_w = _stroke_width(size, bg, r.kind)
-                for line, lx, ly in placed:
-                    _draw_styled_text(pil, ox + lx, oy + ly, line, f, fill, stroke, stroke_w, r.kind, scale_x)
+                shapes[idx] = dict(
+                    size=size, placed=placed, scale_x=scale_x, ox=ox, oy=oy, bg=bg, cap=max(cap, 12),
+                    font_path=r_font, font=_font(r_font, size), stroke_w=_stroke_width(size, bg, r.kind),
+                )  # fmt: skip
                 continue
 
         # 2순위(그림 위 글자·모양 인식 실패): 사각형 안에 배치
@@ -2009,6 +2103,7 @@ def typeset(
             ex, ey = int(r.w * 0.15), int(r.h * 0.15)
             x1, y1 = max(0, x1 - ex), max(0, y1 - ey)
             x2, y2 = min(W, x2 + ex), min(clean_gray.shape[0], y2 + ey)
+        boxed[idx] = (x1, y1, x2, y2)
         pad = 2
         bw, bh = max(8, x2 - x1 - 2 * pad), max(8, y2 - y1 - 2 * pad)
         if r.kind == "sfx":
@@ -2033,6 +2128,15 @@ def typeset(
         for i, line in enumerate(lines):
             _draw_styled_text(
                 pil, cx, cy + i * line_h + line_h / 2, line, f, fill, stroke, stroke_w, r.kind, scale_x
+            )
+
+    _borrow_space(clean_gray, regions, shapes, boxed, lobe_cache)
+    for idx, s in shapes.items():
+        r = regions[idx]
+        fill, stroke = _pick_colors(r, s["bg"])
+        for line, lx, ly in s["placed"]:
+            _draw_styled_text(
+                pil, s["ox"] + lx, s["oy"] + ly, line, s["font"], fill, stroke, s["stroke_w"], r.kind, s["scale_x"]
             )
     return pil
 
