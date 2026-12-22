@@ -913,18 +913,22 @@ def _merge_slice_regions(existing: list[Region], incoming: list[Region], prev_ye
 # ---------------------------------------------------------------------------
 
 
-def _region_text_mask(gray: np.ndarray, r: Region, thr: int = 60) -> tuple[np.ndarray, tuple, float, int]:
+def _region_text_mask(
+    gray: np.ndarray, r: Region, thr: int = 60
+) -> tuple[np.ndarray, tuple, float, int, np.ndarray]:
     """박스 주변 crop에서 글자 픽셀만 골라낸 마스크를 만든다.
 
-    반환: (crop 크기 마스크, crop 좌표, 배경 밝기, 글자 크기 추정)
+    반환: (crop 크기 마스크, crop 좌표, 배경 밝기, 글자 크기 추정, 바깥 그림 마스크)
     말풍선 테두리처럼 crop 가장자리에 닿는 큰 덩어리는 글자가 아니라고 보고 제외한다.
+    바깥 그림 마스크: 그렇게 제외한 덩어리(말풍선 테두리, 모서리에 걸린 말풍선 밖 그림)
     """
     H, W = gray.shape
     pad = max(6, int(0.06 * min(r.w, r.h)))
     x1, y1 = max(0, min(W, r.x1 - pad)), max(0, min(H, r.y1 - pad))
     x2, y2 = max(0, min(W, r.x2 + pad)), max(0, min(H, r.y2 + pad))
     if x2 <= x1 or y2 <= y1:
-        return np.zeros((0, 0), np.uint8), (x1, y1, x2, y2), 255.0, 0
+        empty = np.zeros((0, 0), np.uint8)
+        return empty, (x1, y1, x2, y2), 255.0, 0, empty
     crop = gray[y1:y2, x1:x2]
     h, w = crop.shape
 
@@ -935,7 +939,7 @@ def _region_text_mask(gray: np.ndarray, r: Region, thr: int = 60) -> tuple[np.nd
     diff = (np.abs(crop.astype(np.int16) - bg) > thr).astype(np.uint8)
     n, labels, stats, _ = cv2.connectedComponentsWithStats(diff, connectivity=8)
     if n <= 1:
-        return np.zeros_like(diff), (x1, y1, x2, y2), bg, 0
+        return np.zeros_like(diff), (x1, y1, x2, y2), bg, 0, np.zeros_like(diff)
 
     xs, ys, cws, chs, areas = stats[1:, 0], stats[1:, 1], stats[1:, 2], stats[1:, 3], stats[1:, 4]
     sizes = np.maximum(cws, chs)
@@ -950,19 +954,41 @@ def _region_text_mask(gray: np.ndarray, r: Region, thr: int = 60) -> tuple[np.nd
     # 세로쓰기에서 위아래 글자가 붙어 한 덩어리가 되면 길쭉해지므로, 길쭉한 덩어리는 짧은 변을 글자 크기로 봄
     elong = np.maximum(cws, chs) > 1.4 * np.maximum(1, np.minimum(cws, chs))
     gsz = np.where(elong, np.minimum(cws, chs), sizes)
-    cand = gsz[~noise & (areas > 3) & (sizes < 0.7 * max(w, h))]
-    glyph = int(np.percentile(cand, 90)) if len(cand) else (int(np.percentile(interior, 90)) if len(interior) else 0)
+    is_cand = ~noise & (areas > 3) & (sizes < 0.7 * max(w, h))
+
+    def estimate(sel: np.ndarray) -> int:
+        vals = gsz[sel] if sel.any() else interior
+        return int(np.percentile(vals, 90)) if len(vals) else 0
+
+    glyph = estimate(is_cand)
 
     # 가장자리에 닿더라도 글자 크기 정도의 작은 덩어리는 (박스가 글자를 살짝 자른 경우) 유지
     limit = glyph * 2.5 if glyph else 0
-    drop = (touches & (sizes > limit)) | noise
-    keep_labels = np.concatenate([[False], ~drop])
-    mask = keep_labels[labels].astype(np.uint8) * 255
+    outside = touches & (sizes > limit)
+    # crop 안에서는 작아 보여도 밖으로 크게 이어지면 말풍선 모서리에 걸린 바깥 그림/테두리다.
+    # (글자로 보고 지우면 말풍선 밖에 흰 사각형 모서리가 생김) → 더 넓은 창에서 실제 크기를 잰다
+    unsure = np.nonzero(touches & ~outside & ~noise)[0]
+    if len(unsure):
+        mg = int(limit) + 8
+        ox1, oy1, ox2, oy2 = max(0, x1 - mg), max(0, y1 - mg), min(W, x2 + mg), min(H, y2 + mg)
+        wide = (np.abs(gray[oy1:oy2, ox1:ox2].astype(np.int16) - bg) > thr).astype(np.uint8)
+        _, wlab, wst, _ = cv2.connectedComponentsWithStats(wide, connectivity=8)
+        wlab = wlab[y1 - oy1 : y2 - oy1, x1 - ox1 : x2 - ox1]
+        for i in unsure:
+            bx, by, bw, bh = xs[i], ys[i], cws[i], chs[i]
+            sub = labels[by : by + bh, bx : bx + bw] == i + 1
+            k = int(wlab[by : by + bh, bx : bx + bw][sub][0])
+            outside[i] = max(wst[k, cv2.CC_STAT_WIDTH], wst[k, cv2.CC_STAT_HEIGHT]) > limit
+        if (is_cand & ~outside).any():
+            glyph = estimate(is_cand & ~outside)
+    mask = np.concatenate([[False], ~(outside | noise)])[labels].astype(np.uint8) * 255
+    art = np.concatenate([[False], outside & ~noise])[labels].astype(np.uint8) * 255
 
     # 안티앨리어싱 테두리까지 지우도록 팽창. 효과음은 흰 외곽선까지 덮도록 더 크게
     it = 2 + (glyph // 15 if r.kind in ("sfx", "sign") or textured else 0)
     mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=it)
-    return mask, (x1, y1, x2, y2), bg, glyph
+    mask[art > 0] = 0  # 팽창이 말풍선 테두리를 갉아먹지 않게
+    return mask, (x1, y1, x2, y2), bg, glyph, art
 
 
 WARN_TEXT = {
@@ -1003,9 +1029,10 @@ def _extract_text_color(
     return [r, g, b]
 
 
-def _fit_gradient_fill(crop: np.ndarray, mask: np.ndarray) -> Optional[np.ndarray]:
-    """배경이 매끄러운 선형 그라데이션(말풍선/나레이션)이면 평면 근사로 글자 픽셀 값을 반환한다."""
-    bg_mask = mask == 0
+def _fit_gradient_fill(crop: np.ndarray, mask: np.ndarray, bg_mask: np.ndarray) -> Optional[np.ndarray]:
+    """배경이 매끄러운 선형 그라데이션(말풍선/나레이션)이면 평면 근사로 글자 픽셀 값을 반환한다.
+
+    bg_mask: 배경 표본으로 쓸 픽셀 (글자와 말풍선 밖 그림 제외)"""
     if int(bg_mask.sum()) < max(24, int(0.25 * mask.size)):
         return None
     h, w = mask.shape
@@ -1041,7 +1068,7 @@ def clean_text(
 
     H, W = gray.shape
     for r in regions:
-        m, (x1, y1, x2, y2), bg, glyph = _region_text_mask(gray, r)
+        m, (x1, y1, x2, y2), bg, glyph, art = _region_text_mask(gray, r)
         r.glyph_size = glyph
         if r.warn in ("erase_too_wide", "art_text"):
             r.warn = ""  # 매번 다시 판단
@@ -1063,8 +1090,14 @@ def clean_text(
             r.text_color = None
             continue
         crop = out[y1:y2, x1:x2]
-        non_text = crop[m == 0]
-        nt_gray = gray[y1:y2, x1:x2][m == 0]
+        # 배경 표본에서 말풍선 테두리·바깥 그림은 뺀다. 남는 배경이 적으면(그림 위 글자) 빼지 않음
+        bg_px = m == 0
+        if art.any():
+            inside = bg_px & (cv2.dilate(art, np.ones((3, 3), np.uint8), iterations=2) == 0)
+            if int(inside.sum()) >= 0.35 * m.size:
+                bg_px = inside
+        non_text = crop[bg_px]
+        nt_gray = gray[y1:y2, x1:x2][bg_px]
         bg_med = np.median(non_text, axis=0) if len(non_text) > 0 else None
         r.text_color = _extract_text_color(crop, m, bg_med)
         # 말풍선/나레이션 배경 = 균일한 단색(흰/검은 말풍선, 컬러/파스텔 나레이션 박스 포함)
@@ -1083,7 +1116,7 @@ def clean_text(
             crop[m > 0] = color
             continue
         if r.kind in ("bubble", "narration"):
-            grad_vals = _fit_gradient_fill(crop, m)
+            grad_vals = _fit_gradient_fill(crop, m, bg_px)
             if grad_vals is not None:
                 crop[m > 0] = grad_vals
                 continue

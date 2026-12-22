@@ -484,6 +484,41 @@ class TestProTypesetAndCleaning(unittest.TestCase):
         self.assertEqual(reg.warn, "")
         self.assertLess(np.abs(cleaned[60, 100].astype(int) - expected_mid.astype(int)).max(), 12)
 
+    @staticmethod
+    def _narrow_bubble_page():
+        """어두운 그림 위의 좁고 긴 말풍선. 글자 박스 모서리가 말풍선 밖으로 나간다."""
+        img = np.zeros((420, 300, 3), np.uint8)
+        img[:] = np.linspace(10, 110, 420, dtype=np.uint8)[:, None, None]
+        img[:, 150:] = 15
+        cv2.ellipse(img, (150, 210), (52, 150), 0, 0, 360, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.ellipse(img, (150, 210), (52, 150), 0, 0, 360, (0, 0, 0), 2, cv2.LINE_AA)
+        blank = img.copy()
+        for cx in (135, 168):
+            for y in range(110, 310, 26):
+                cv2.rectangle(img, (cx - 9, y), (cx + 9, y + 18), (0, 0, 0), 2)
+                cv2.line(img, (cx - 9, y + 9), (cx + 9, y + 9), (0, 0, 0), 2)
+        text = (np.abs(img.astype(int) - blank).max(axis=2) > 0).astype(np.uint8) * 255
+        return img, blank, text
+
+    def test_erase_keeps_art_outside_narrow_bubble(self):
+        img, blank, text = self._narrow_bubble_page()
+        for tm in (None, text):
+            for box in ((102, 88, 198, 332), (114, 92, 186, 328), (118, 104, 182, 316)):
+                with self.subTest(mask=tm is not None, box=box):
+                    reg = core.Region(*box, "a", "번역", "bubble")
+                    cleaned = core.clean_text(img, [reg], tm)
+                    self.assertEqual(reg.warn, "")
+                    self.assertLess(np.abs(cleaned.astype(int) - blank).max(), 12)
+                    self.assertLess(reg.glyph_size, 30)
+
+    def test_erase_still_removes_glyph_clipped_by_box(self):
+        img = np.full((200, 200, 3), 255, np.uint8)
+        for y in (50, 80, 110):
+            cv2.rectangle(img, (90, y), (110, y + 20), (0, 0, 0), 3)
+        reg = core.Region(80, 40, 120, 121, "a", "번역", "bubble")  # 마지막 글자가 crop 밖으로 잘림
+        cleaned = core.clean_text(img, [reg])
+        self.assertEqual(int(cleaned[:126].min()), 255)
+
     def test_page_level_font_size_normalization(self):
         seen_max_sizes = []
         orig_fit = core._fit_with_scale
