@@ -115,6 +115,7 @@ from core import (
     zip_images,
     zip_member_name,
 )
+import local_llm
 import models
 import ui_style
 import updater
@@ -1190,6 +1191,25 @@ class DownloadWorker(QThread):
                     stop_event=self._stop_event,
                 )
             self.done.emit(", ".join(models.MODELS[k]["label"] for k in self.keys))
+        except InterruptedError:
+            return
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class LocalLLMDownloadWorker(DownloadWorker):
+    """로컬 번역 엔진(llama.cpp + Gemma 4) 설치"""
+
+    def __init__(self):
+        super().__init__([])
+
+    def run(self):
+        try:
+            local_llm.install(
+                lambda got, total: self.progress.emit(got // (1 << 20), max(1, total // (1 << 20))),
+                stop_event=self._stop_event,
+            )
+            self.done.emit(f"로컬 번역 ({local_llm.LABEL})")
         except InterruptedError:
             return
         except Exception as e:
@@ -2297,6 +2317,19 @@ class MainWindow(QMainWindow):
         form_api.setSpacing(8)
         form_api.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form_api.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.cb_engine = QComboBox()
+        self.cb_engine.addItem("Gemini API (빠름 · 품질 우선)", "api")
+        self.cb_engine.addItem(f"로컬 ({local_llm.LABEL} · 무료)", "local")
+        _fit_combo(self.cb_engine)
+        self.cb_engine.setToolTip(
+            "Gemini API: 인터넷으로 번역. API 키와 크레딧이 필요합니다\n"
+            "로컬: API 비용 없이 이 PC에서 번역 (한 장씩, 페이지당 약 15~20초)\n"
+            "→ NVIDIA VRAM 8GB 이상, 남은 RAM 약 14GB, 디스크 약 16GB 필요. 위치 찾기는 '로컬 감지 모델'을 권장"
+        )
+        self.cb_engine.activated.connect(self.on_engine_changed)
+        self.cb_engine.currentIndexChanged.connect(lambda *_: self._sync_engine_ui())
+        form_api.addRow("번역 엔진", self.cb_engine)
+
         key_row = QHBoxLayout()
         key_row.setSpacing(4)
         self.ed_key = QLineEdit()
@@ -2350,6 +2383,7 @@ class MainWindow(QMainWindow):
         )
         self.cb_tier.currentIndexChanged.connect(lambda *_: self._update_status_pills())
         form_api.addRow("요금 티어", self.cb_tier)
+        self.form_api = form_api
         c_api_lay.addLayout(form_api)
         sl.addWidget(c_api)
 
@@ -2660,10 +2694,13 @@ class MainWindow(QMainWindow):
         self._refresh_fit_icons()
 
     def _update_status_pills(self):
-        model_name = self.cb_model.currentText().strip() or DEFAULT_MODEL
-        tier_label = "Flex" if self.cb_tier.currentData() == "flex" else "표준"
         dev_label = models.active_device_label()
-        self.lbl_status_model.setText(f"{model_name} · {tier_label} · {dev_label}")
+        if self._local_engine():
+            self.lbl_status_model.setText(f"로컬 {local_llm.LABEL} · {dev_label}")
+        else:
+            model_name = self.cb_model.currentText().strip() or DEFAULT_MODEL
+            tier_label = "Flex" if self.cb_tier.currentData() == "flex" else "표준"
+            self.lbl_status_model.setText(f"{model_name} · {tier_label} · {dev_label}")
 
         page = self.page()
         if page is not None:
@@ -2763,6 +2800,8 @@ class MainWindow(QMainWindow):
         self.view.fit_mode = fit_mode
         self._on_fit_mode_changed(fit_mode)
 
+        engine = s.value("engine", "api")
+        self.cb_engine.setCurrentIndex(1 if engine == "local" and local_llm.is_ready() else 0)
         self.cb_model.setCurrentText(s.value("model", DEFAULT_MODEL))
         self.cb_thinking.setCurrentIndex(max(0, self.cb_thinking.findData(s.value("thinking_level", "low"))))
         self.cb_tier.setCurrentIndex(max(0, self.cb_tier.findData(s.value("service_tier", "standard"))))
@@ -2797,6 +2836,7 @@ class MainWindow(QMainWindow):
         s = self.settings
         s.setValue("theme", self._theme)
         s.setValue("view_fit_mode", self.view._last_fit_mode)
+        s.setValue("engine", self.cb_engine.currentData())
         s.setValue("model", self.cb_model.currentText())
         s.setValue("thinking_level", self.cb_thinking.currentData() or "auto")
         s.setValue("service_tier", self.cb_tier.currentData() or "standard")
@@ -3024,6 +3064,8 @@ class MainWindow(QMainWindow):
         for w in (self.worker, self.dl_worker, self.upd_dl_worker, self.export_worker, self.thumb_worker):
             if w and w.isRunning():
                 w.stop()
+        if self._busy():
+            local_llm.stop()  # 로컬 번역 중이면 응답을 기다리지 않고 끊는다
         deadline = time.monotonic() + 5.0
         still_running = False
         for w in (
@@ -3046,6 +3088,7 @@ class MainWindow(QMainWindow):
             e.ignore()
             return
         self._save_settings()
+        local_llm.stop()
         super().closeEvent(e)
 
     # ===== 페이지 관리 =======================================================
@@ -3954,14 +3997,13 @@ class MainWindow(QMainWindow):
         if not targets:
             self.statusBar().showMessage("번역문이 비어 있는 박스가 없습니다.", 4000)
             return
-        key = self._api_key()
-        if not key:
+        key, model = self._engine_args()
+        if not model:
             return
         boxes = [(page.regions[i].x1, page.regions[i].y1, page.regions[i].x2, page.regions[i].y2) for i in targets]
         others = [r for i, r in enumerate(page.regions) if i not in targets]
         ctx = build_context(others)
         glossary = merge_glossary(self.ed_glossary.toPlainText(), parse_glossary(self.ed_auto.toPlainText()))
-        model = self.cb_model.currentText().strip() or DEFAULT_MODEL
         thinking_level = self.cb_thinking.currentData() or "auto"
         service_tier = self.cb_tier.currentData() or "standard"
         rtl = self.cb_dir.currentData() != "ltr"
@@ -4023,6 +4065,32 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "API 키 필요", "오른쪽 [설정] 탭에 Gemini API 키를 입력하세요.")
             self.ed_key.setFocus()
         return key
+
+    def _local_engine(self) -> bool:
+        return self.cb_engine.currentData() == "local"
+
+    def _engine_args(self) -> tuple[str, str]:
+        """(API 키, 모델). 아직 번역할 수 없으면 안내를 띄우고 모델을 빈 문자열로 돌려준다"""
+        if self._local_engine():
+            if local_llm.is_ready():
+                return "", local_llm.LOCAL_MODEL
+            self.download_local_llm()
+            return "", ""
+        key = self._api_key()
+        return key, (self.cb_model.currentText().strip() or DEFAULT_MODEL) if key else ""
+
+    def _sync_engine_ui(self):
+        local = self._local_engine()
+        for row in range(1, self.form_api.rowCount()):  # 첫 줄(번역 엔진) 아래는 모두 API 설정
+            self.form_api.setRowVisible(row, not local)
+        self.sp_workers.setEnabled(not local)  # 로컬은 항상 한 장씩
+        self._update_status_pills()
+
+    def on_engine_changed(self, *_):
+        if self._local_engine() and not local_llm.is_ready() and not self.download_local_llm():
+            self.cb_engine.setCurrentIndex(0)
+        elif not self._local_engine() and not self._busy():
+            local_llm.stop()
 
     def _merge_names(self, names):
         if not names or not self.chk_names.isChecked():
@@ -4108,8 +4176,8 @@ class MainWindow(QMainWindow):
         self._start_translate_task(indices, "translate")
 
     def _start_translate_task(self, indices: list[int], task: str):
-        key = self._api_key()
-        if not key:
+        key, model = self._engine_args()
+        if not model:
             return
         if self.chk_lama.isChecked() and models.is_outdated("lama") and not self._lama_update_asked:
             self._lama_update_asked = True  # 거절하면 이번 실행에서는 예전 모델을 계속 사용
@@ -4118,7 +4186,7 @@ class MainWindow(QMainWindow):
         self._save_settings()
         opts = {
             "api_key": key,
-            "model": self.cb_model.currentText().strip() or DEFAULT_MODEL,
+            "model": model,
             "thinking_level": self.cb_thinking.currentData() or "auto",
             "service_tier": self.cb_tier.currentData() or "standard",
             "glossary": self.ed_glossary.toPlainText(),
@@ -4132,7 +4200,7 @@ class MainWindow(QMainWindow):
             "rtl": self.cb_dir.currentData() != "ltr",
             "detector": self.cb_detector.currentData() or "gemini",
             "use_lama": self.chk_lama.isChecked(),
-            "workers": self.sp_workers.value(),
+            "workers": 1 if self._local_engine() else self.sp_workers.value(),
             "task": task,
         }
         if task == "translate" and opts["detector"] == "local" and not models.local_detector_ready():
@@ -4268,7 +4336,31 @@ class MainWindow(QMainWindow):
         if force:
             for k in keys:
                 models.model_path(k).unlink(missing_ok=True)
-        self.dl_worker = DownloadWorker(keys)
+        self._run_download(DownloadWorker(keys))
+        return True
+
+    def download_local_llm(self) -> bool:
+        """로컬 번역 엔진을 받을지 묻고 백그라운드로 설치. 시작했으면 True"""
+        if self._busy():
+            return False
+        reason = local_llm.unsupported_reason()
+        if reason:
+            QMessageBox.warning(self, "로컬 번역 사용 불가", reason)
+            return False
+        size = local_llm.missing_bytes() / 1e9
+        if QMessageBox.question(
+            self,
+            "로컬 번역 엔진 다운로드",
+            f"다음을 받습니다 (약 {size:.1f}GB):\n· llama.cpp (실행 프로그램)\n· {local_llm.LABEL} (번역 모델, Apache 2.0)\n\n"
+            f"저장 위치: {local_llm.root_dir()}\n\n"
+            "번역할 때 RAM을 약 14GB 쓰므로 Unity 같은 큰 프로그램은 닫는 것이 좋습니다.",
+        ) != QMessageBox.StandardButton.Yes:
+            return False
+        self._run_download(LocalLLMDownloadWorker())
+        return True
+
+    def _run_download(self, worker: DownloadWorker):
+        self.dl_worker = worker
         self.progress.setRange(0, 0)
         self.progress.setFormat("")
         self.progress.show()
@@ -4285,9 +4377,12 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("모델 다운로드 중…")
         self.dl_worker.start()
         self._update_buttons()
-        return True
 
     def _after_download(self):
+        if isinstance(self.dl_worker, LocalLLMDownloadWorker):
+            if self._local_engine() and not local_llm.is_ready():
+                self.cb_engine.setCurrentIndex(0)
+            return
         if self.cb_detector.currentData() == "local" and not models.any_local_detector():
             self.cb_detector.setCurrentIndex(self.cb_detector.findData("gemini"))
         if self.chk_lama.isChecked() and not models.is_available("lama"):
@@ -4327,7 +4422,7 @@ class MainWindow(QMainWindow):
             as_zip=str(self.settings.value("export_zip", "false")).lower() == "true",
             include_json=str(self.settings.value("export_json", "true")).lower() == "true",
             api_key=self.ed_key.text().strip() or None,
-            model=self.cb_model.currentText().strip() or DEFAULT_MODEL,
+            model=local_llm.LOCAL_MODEL if self._local_engine() else self.cb_model.currentText().strip() or DEFAULT_MODEL,
             image_format=str(self.settings.value("export_format", "source")),
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:

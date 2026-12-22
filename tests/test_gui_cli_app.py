@@ -90,6 +90,34 @@ class TestGUI(unittest.TestCase):
         Image.new("RGB", size, color).save(p)
         return p
 
+    def _use_local(self):
+        self.win.cb_engine.setCurrentIndex(self.win.cb_engine.findData("local"))
+
+    def test_engine_choice_reaches_worker(self):
+        self.win.add_paths([str(self._make_img("a.png"))])
+        self.win.ed_key.setText("k")
+        self.win.sp_workers.setValue(3)
+        with mock.patch.object(self.win, "_run_worker") as run, mock.patch.object(gui.local_llm, "is_ready", return_value=True):
+            self.win._start_translate_task([0], "translate")
+            api = run.call_args.args[1]
+            self._use_local()
+            self.win.ed_key.setText("")
+            self.win._start_translate_task([0], "translate")
+            local = run.call_args.args[1]
+        self.assertEqual((api["api_key"], api["workers"]), ("k", 3))
+        self.assertFalse(gui.local_llm.is_local(api["model"]))
+        self.assertEqual((local["model"], local["workers"]), (gui.local_llm.LOCAL_MODEL, 1))
+        self.assertFalse(self.win.form_api.isRowVisible(self.win.cb_model))
+        self.assertIn("로컬", self.win.lbl_status_model.text())
+
+    def test_local_engine_reverts_when_not_installed(self):
+        with mock.patch.object(gui.local_llm, "is_ready", return_value=False), \
+                mock.patch.object(gui.local_llm, "unsupported_reason", return_value="GPU 없음"), \
+                mock.patch.object(gui.QMessageBox, "warning"):
+            self._use_local()
+            self.win.on_engine_changed()
+        self.assertEqual(self.win.cb_engine.currentData(), "api")
+
     def test_dpapi_round_trip(self):
         secret = "AIzaSy-test-secret-12345"
         enc = gui._protect_secret(secret)

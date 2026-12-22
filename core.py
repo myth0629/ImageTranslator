@@ -26,6 +26,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field
 
+import local_llm
+
 DEFAULT_MODEL = "gemini-3.7-flash"
 MODEL_CHOICES = [
     "gemini-helium",
@@ -209,7 +211,9 @@ MODES = {
 }
 
 
-def _client(api_key: Optional[str], service_tier: Optional[str] = None):
+def _client(api_key: Optional[str], service_tier: Optional[str] = None, model: str = ""):
+    if local_llm.is_local(model):
+        return None  # 로컬 모델은 API를 쓰지 않는다
     from google import genai
     from google.genai import types
 
@@ -312,6 +316,11 @@ def _call_gemini(
     usage_out: Optional[dict] = None,
 ):
     """구조화 출력 호출 + 차단 감지 + 재시도. 차단이면 ContentBlocked (재시도 안 함)."""
+    if local_llm.is_local(model):
+        try:
+            return local_llm.generate(contents, schema, log=log, stop_event=stop_event, usage_out=usage_out)
+        except local_llm.LocalTruncated as e:
+            raise OutputTruncated(str(e)) from e
     from google.genai import types
 
     use_safety = True
@@ -468,7 +477,7 @@ def detect_and_translate(
     usage_out: Optional[dict] = None,
 ) -> tuple[list[Region], list[tuple[str, str]]]:
     """[페이지 모드] 이미지를 통째로 보내 (Region 목록, 고유명사 목록)을 돌려준다."""
-    client = _client(api_key, service_tier=service_tier)
+    client = _client(api_key, service_tier=service_tier, model=model)
     W, H = image.size
     res = _call_gemini(
         client,
@@ -596,7 +605,7 @@ def translate_crops(
     GUI에서 직접 그린 새 박스를 번역할 때도 사용."""
     if not boxes:
         return [], []
-    client = _client(api_key, service_tier=service_tier)
+    client = _client(api_key, service_tier=service_tier, model=model)
     W, H = image.size
     contents: list = []
     for i, (x1, y1, x2, y2) in enumerate(boxes, 1):
@@ -754,7 +763,7 @@ def translate_boxes_with_page(
     """로컬 감지 박스에 번호를 그려 페이지째 보내고, 번호별 번역을 받는다."""
     if not boxes:
         return [], []
-    client = _client(api_key, service_tier=service_tier)
+    client = _client(api_key, service_tier=service_tier, model=model)
     W, H = image.size
     box_list = "\n".join(
         f"{i}: [{int(y1 / H * 1000)}, {int(x1 / W * 1000)}, {int(y2 / H * 1000)}, {int(x2 / W * 1000)}]"
@@ -2488,7 +2497,7 @@ def translate_title(title: str, api_key: Optional[str], model: str = "", log: Op
     """작품 제목을 한국어로. 이미 한글이 있거나 실패하면 원래 제목 그대로."""
     if not title.strip() or has_hangul(title):
         return title
-    client = _client(api_key)
+    client = _client(api_key, model=model)
     prompt = (
         "다음은 만화/웹툰 작품 제목입니다. 한국 정식 발매·통용 제목이 있으면 그것을, 없으면 자연스러운 한국어로 옮기세요. "
         "고유명사는 한국어 표기로. 설명 없이 제목만.\n\n제목: " + title

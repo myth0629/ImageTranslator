@@ -147,6 +147,15 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 - **설정** 탭의 **가속 장치**(명령줄은 `--device auto|gpu|cpu`)에서 수동으로 CPU만 쓰도록 바꿀 수 있습니다.
 - 감지 모델 마스크는 프로젝트 파일에 함께 저장되어, 다시 열어도 그대로 사용
 
+## 로컬 번역 (API 없이)
+
+**설정 → 번역 엔진**에서 `Gemini API`와 `로컬 (Gemma 4 26B)` 중 고릅니다. 로컬을 처음 고르면 필요한 파일(약 16GB)을 `사용자 폴더\LocalLLM`에 받습니다.
+
+- 필요 사양: Windows, NVIDIA VRAM 8GB 이상, 남은 RAM 약 14GB. 번역 중에는 Unity 같은 큰 프로그램을 닫는 것이 좋습니다.
+- 한 장씩 처리하며 RTX 5060 기준 페이지당 약 15~20초입니다. 번역 품질은 Gemini가 더 좋을 수 있습니다.
+- 위치 찾기는 **로컬 감지 모델**을 함께 쓰는 것을 권장합니다.
+- 5분 동안 쓰지 않거나 앱을 닫으면 모델을 종료해 메모리를 돌려줍니다.
+
 ## 3-3. 주의 표시 (그림 훼손 방지)
 
 자동으로 지우다가 그림을 망칠 수 있는 경우, **원본을 그대로 두고** 페이지 목록에 `주의 N`, 표에 빨간 줄로 표시합니다. 빨간 줄에 마우스를 올리면 이유가 나와요.
@@ -191,6 +200,7 @@ python cli.py render page01.png output/page01.json -o page01_수정.png   # JSON
 
 | 파일 | 역할 |
 |---|---|
+| `local_llm.py` | 로컬 번역 엔진 (Gemma 4 + llama.cpp 설치·실행) |
 | `core.py` | Gemini 감지·번역 / 원문 지우기 / 한글 식자 / 웹툰 분할 |
 | `models.py` | 로컬 감지 모델·LaMa (ONNX), 자동 다운로드 |
 | `version.py` | 앱 버전 및 GitHub 저장소 정보 |
