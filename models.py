@@ -488,6 +488,16 @@ def detect_layout(image: Image.Image) -> tuple[list[tuple[int, int, int, int, st
 # ---------------------------------------------------------------------------
 
 
+def _resize_mask(mask: np.ndarray, size: int) -> np.ndarray:
+    """0/1 마스크를 size x size로. 줄일 때 얇은 획이 사라지지 않게, 조금이라도 걸친 픽셀은 모두 1로 둔다."""
+    h, w = mask.shape
+    if h > size or w > size:
+        # uint8로 줄이면 작은 값이 0으로 반올림되므로 float로 계산
+        small = cv2.resize(mask.astype(np.float32), (min(w, size), min(h, size)), interpolation=cv2.INTER_AREA)
+        mask = (small > 0).astype(np.uint8)
+    return cv2.resize(mask, (size, size), interpolation=cv2.INTER_NEAREST)
+
+
 def lama_inpaint(img_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """mask(>0)인 부분을 LaMa로 복원. 마스크 덩어리별로 주변을 잘라 512x512로 처리해서 붙인다."""
     sess = _session("lama")
@@ -524,7 +534,7 @@ def lama_inpaint(img_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
             continue
         interp = cv2.INTER_AREA if (cw > S or ch > S) else cv2.INTER_CUBIC
         im = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), (S, S), interpolation=interp)
-        mm = cv2.resize(cm, (S, S), interpolation=cv2.INTER_NEAREST)
+        mm = _resize_mask(cm, S)
         x_img = im.transpose(2, 0, 1)[None].astype(np.float32) / 255.0
         x_msk = mm[None, None].astype(np.float32)
         res = _run_with_fallback("lama", {img_in.name: x_img, msk_in.name: x_msk})[0][0]

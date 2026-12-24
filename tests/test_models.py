@@ -174,6 +174,23 @@ class TestModels(unittest.TestCase):
         self.assertTrue(in_upscales)
         self.assertTrue(all(i == cv2.INTER_CUBIC for i in in_upscales))
 
+    def test_resize_mask_keeps_thin_strokes_when_shrinking(self):
+        for x in range(100, 112):  # 위치에 따라 최근접 축소로는 사라지던 1px 세로획
+            m = np.zeros((1500, 1500), np.uint8)
+            m[50:-50, x] = 1
+            out = models._resize_mask(m, 512)
+            self.assertEqual(out.shape, (512, 512))
+            self.assertTrue(out[20:-20].any(axis=1).all(), x)
+            self.assertLessEqual(int(out.sum(axis=1).max()), 2)
+        # 한 변만 512보다 큰 경우(좁은 페이지)
+        m = np.zeros((1500, 300), np.uint8)
+        m[701, :] = 1
+        self.assertTrue(models._resize_mask(m, 512).any(axis=0).all())
+        # 확대할 때는 값이 0/1 그대로
+        m = np.zeros((100, 100), np.uint8)
+        m[40:60, 40:60] = 1
+        self.assertEqual(set(np.unique(models._resize_mask(m, 512))), {0, 1})
+
     def test_device_controls_and_gpu_fallback(self):
         orig_mode = models.get_device_mode()
         try:

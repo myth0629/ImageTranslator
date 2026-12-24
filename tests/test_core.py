@@ -32,6 +32,51 @@ class TestCoreUtilities(unittest.TestCase):
         self.assertNotIn("루피(자동)", merged)
         self.assertIn("ゾロ = 조로", merged)
 
+    def test_box_marker_labels_do_not_cover_text(self):
+        page = Image.new("RGB", (1000, 1400), "white")
+        cases = {
+            "페이지 맨 위": [(100, 2, 200, 120)],
+            "위쪽에 이웃": [(100, 200, 300, 290), (100, 300, 300, 400)],
+            "왼쪽 위 모서리": [(0, 0, 80, 100)],
+            "오른쪽 아래 모서리": [(900, 1300, 1000, 1400)],
+        }
+        for name, boxes in cases.items():
+            out = np.asarray(core._draw_box_markers(page, boxes))
+            for x1, y1, x2, y2 in boxes:
+                # 페이지 끝에 붙은 박스는 테두리(2px)가 안쪽에 걸리므로 그만큼 빼고 본다
+                self.assertTrue((out[y1 + 3 : y2 - 3, x1 + 3 : x2 - 3] == 255).all(), name)
+            # 테두리만이 아니라 라벨(빨간 바탕의 흰 글씨)도 실제로 그려졌는지
+            red = ((out[..., 0] > 200) & (out[..., 1] < 60)).astype(np.uint8)
+            solid = cv2.erode(red, np.ones((3, 3), np.uint8))
+            self.assertTrue(solid.any(), name)
+
+    def test_label_positions_do_not_overlap_each_other(self):
+        first = core._label_pos((100, 100, 200, 200), 20, 20, 1000, 1000, [(100, 100, 200, 200)])
+        self.assertEqual(first, (100, 80))
+        taken = [(100, 100, 200, 200), (100, 80, 120, 100)]
+        self.assertEqual(core._label_pos((100, 100, 200, 200), 20, 20, 1000, 1000, taken), (180, 80))
+
+    def test_detector_mask_dilation_scales_with_resolution(self):
+        self.assertEqual(core._mask_dilate_iters(700, 1000), 2)
+        self.assertEqual(core._mask_dilate_iters(1400, 2000), 2)
+        self.assertEqual(core._mask_dilate_iters(2800, 4000), 3)
+        self.assertEqual(core._mask_dilate_iters(3500, 5000), 4)
+        self.assertEqual(core._mask_dilate_iters(2800, 2000), 2)  # 펼침면
+        self.assertEqual(core._mask_dilate_iters(800, 20000), 2)  # 웹툰
+
+        def erased_width(W, H):
+            img = np.full((H, W, 3), 255, np.uint8)
+            img[::2] = 90  # 단색이 아닌 배경 → 감지 마스크만 인페인팅
+            tm = np.zeros((H, W), np.uint8)
+            tm[300:400, 300:310] = 255
+            seen = {}
+            with mock.patch.object(core, "_inpaint_telea_local", side_effect=lambda i, m, r: seen.setdefault("m", m) is None or i):
+                core.clean_text(img, [core.Region(250, 250, 450, 450, "", "", "bubble")], tm)
+            return int((seen["m"][350] > 0).sum())
+
+        self.assertEqual(erased_width(1400, 2000), 10 + 2 * 2)
+        self.assertEqual(erased_width(2800, 4000), 10 + 2 * 3)
+
     def test_build_context_skips_sfx_and_limits_lines(self):
         regs = [core.Region(0, 0, 10, 10, f"src{i}", f"ko{i}", "bubble") for i in range(20)]
         regs.append(core.Region(0, 0, 10, 10, "ドカン", "쾅", "sfx"))

@@ -718,6 +718,26 @@ Also return "names": proper nouns on this page with the Korean rendering you use
 {context_clause}{glossary_clause}"""
 
 
+def _label_pos(box, tw: int, th: int, W: int, H: int, avoid) -> tuple[int, int]:
+    """번호 라벨(tw x th)의 왼쪽 위 좌표. 박스 둘레 후보 중 avoid(글자 박스·다른 라벨)를 가장 덜 덮는 곳"""
+    x1, y1, x2, y2 = box
+    best, best_cost = (0, 0), None
+    for lx, ly in (
+        (x1, y1 - th), (x2 - tw, y1 - th),  # 위
+        (x1, y2), (x2 - tw, y2),  # 아래
+        (x1 - tw, y1), (x2, y1), (x1 - tw, y2 - th), (x2, y2 - th),  # 왼쪽·오른쪽
+    ):  # fmt: skip
+        lx, ly = max(0, min(lx, W - tw)), max(0, min(ly, H - th))
+        cost = sum(
+            max(0, min(lx + tw, a[2]) - max(lx, a[0])) * max(0, min(ly + th, a[3]) - max(ly, a[1])) for a in avoid
+        )
+        if best_cost is None or cost < best_cost:
+            best, best_cost = (lx, ly), cost
+        if cost == 0:
+            break
+    return best
+
+
 def _draw_box_markers(image: Image.Image, boxes) -> Image.Image:
     """박스 바깥쪽에 번호 달린 빨간 테두리를 그린 사본 (글자를 가리지 않게 여백을 둠)"""
     from PIL import ImageDraw
@@ -731,15 +751,17 @@ def _draw_box_markers(image: Image.Image, boxes) -> Image.Image:
         f = ImageFont.truetype(find_korean_font(), fs)
     except Exception:
         f = ImageFont.load_default()
-    for i, (x1, y1, x2, y2) in enumerate(boxes, 1):
-        p = lw + 3
+    p = lw + 3
+    for x1, y1, x2, y2 in boxes:
         d.rectangle((max(0, x1 - p), max(0, y1 - p), min(W - 1, x2 + p), min(H - 1, y2 + p)), outline=(255, 0, 0), width=lw)
+    # 라벨은 테두리를 모두 그린 뒤에 올린다 (이웃 박스의 테두리가 번호를 가리지 않게)
+    avoid = [tuple(b) for b in boxes]
+    for i, (x1, y1, x2, y2) in enumerate(boxes, 1):
         label = str(i)
-        tw = int(f.getlength(label)) + 6
-        lx, ly = max(0, x1 - p), max(0, y1 - p - fs - 4)
-        if ly < 0:
-            ly = min(H - fs - 4, y2 + p)
-        d.rectangle((lx, ly, lx + tw, ly + fs + 4), fill=(255, 0, 0))
+        tw, th = int(f.getlength(label)) + 6, fs + 4
+        lx, ly = _label_pos((x1 - p, y1 - p, x2 + p, y2 + p), tw + 1, th + 1, W, H, avoid)
+        avoid.append((lx, ly, lx + tw + 1, ly + th + 1))
+        d.rectangle((lx, ly, lx + tw, ly + th), fill=(255, 0, 0))
         d.text((lx + 3, ly + 1), label, fill=(255, 255, 255), font=f)
     return im
 
@@ -1051,6 +1073,12 @@ def _fit_gradient_fill(crop: np.ndarray, mask: np.ndarray, bg_mask: np.ndarray) 
     return np.clip(Xm @ coeffs, 0, 255).astype(np.uint8)
 
 
+def _mask_dilate_iters(W: int, H: int) -> int:
+    """감지 모델 글자 마스크의 팽창 횟수. 해상도가 높을수록 글자 테두리의 번짐도 넓어서 더 키운다.
+    2보다 줄이면 저해상도에서도 글자 테두리가 남는다. 펼침면(두 쪽)은 짧은 변 기준이라 과하게 커지지 않음"""
+    return max(2, min(5, round(min(W, H) / 900)))
+
+
 def clean_text(
     img_bgr: np.ndarray,
     regions: list[Region],
@@ -1067,6 +1095,7 @@ def clean_text(
     inpaint_mask = np.zeros(gray.shape, np.uint8)
 
     H, W = gray.shape
+    tm_iters = _mask_dilate_iters(W, H)
     for r in regions:
         m, (x1, y1, x2, y2), bg, glyph, art = _region_text_mask(gray, r)
         r.glyph_size = glyph
@@ -1084,7 +1113,7 @@ def clean_text(
             if by2 > by1 and bx2 > bx1:
                 tm[by1:by2, bx1:bx2] = text_mask[y1 + by1 : y1 + by2, x1 + bx1 : x1 + bx2]
             if tm.any():
-                tm = cv2.dilate(tm, np.ones((3, 3), np.uint8), iterations=2)
+                tm = cv2.dilate(tm, np.ones((3, 3), np.uint8), iterations=tm_iters)
                 m = cv2.bitwise_or(m, tm)
         if not m.any():
             r.text_color = None
