@@ -77,6 +77,111 @@ class TestCoreUtilities(unittest.TestCase):
         self.assertEqual(erased_width(1400, 2000), 10 + 2 * 2)
         self.assertEqual(erased_width(2800, 4000), 10 + 2 * 3)
 
+    def _open_bubble(self):
+        g = np.full((500, 600), 255, np.uint8)
+        cv2.ellipse(g, (300, 250), (150, 130), 0, 60, 360, 0, 4)  # 오른쪽 아래가 끊긴 말풍선
+        return g, core.Region(245, 180, 355, 320, "o", "지금 도대체 어디로 가려는 거야?", "bubble")
+
+    def test_open_bubble_uses_detected_box_as_boundary(self):
+        g, r = self._open_bubble()
+        self.assertIsNone(core._bubble_lobe(g, r))
+        box = [148, 118, 452, 382]
+        lobe, ox, oy, _ = core._bubble_lobe(g, r, bound=box)
+        ys, xs = np.nonzero(lobe)
+        self.assertGreaterEqual(ox + xs.min(), box[0])
+        self.assertLessEqual(ox + xs.max(), box[2])
+        self.assertGreater(xs.max() - xs.min(), r.w * 1.8)
+        self.assertEqual(int(lobe[125 - oy, 160 - ox]), 0)  # 박스 모서리(말풍선 밖)는 제외
+
+        def ink_width(bubble):
+            r.bubble, r.glyph_size = bubble, 40
+            out = np.asarray(core.typeset(cv2.cvtColor(g, cv2.COLOR_GRAY2BGR), [r], core.find_korean_font()).convert("L"))
+            cols = np.nonzero((out != g).any(axis=0))[0]
+            return int(cols.max() - cols.min())
+
+        self.assertGreater(ink_width(box), ink_width(None) * 1.3)
+        self.assertEqual(ink_width([0, 0, 200, 200]), ink_width(None))  # 글자 박스를 옮겨 어긋난 말풍선은 무시
+
+    @staticmethod
+    def _bar(angle, w=200, h=40):
+        m = np.zeros((400, 400), np.uint8)
+        pts = cv2.boxPoints(((200, 200), (w, h), angle)).astype(np.int32)
+        return cv2.fillPoly(m, [pts], 255)
+
+    def test_text_angle(self):
+        for a in (-35, -12, 12, 35, 45):
+            self.assertAlmostEqual(core._text_angle(self._bar(a)), a, delta=1.5)
+            if abs(a) < 35.5:  # 세로로 놓인 글은 수직선 기준
+                self.assertAlmostEqual(core._text_angle(self._bar(a, 40, 200)), a, delta=1.5)
+        self.assertEqual(core._text_angle(self._bar(0)), 0)
+        self.assertEqual(core._text_angle(self._bar(0, 40, 200)), 0)
+        self.assertEqual(core._text_angle(self._bar(20, 60, 55)), 0)  # 정사각형에 가까우면 알 수 없음
+        self.assertEqual(core._text_angle(np.zeros((50, 50), np.uint8)), 0)
+
+    def test_unrotated_size(self):
+        import math
+
+        for a in (0, 10, -30, 60, 90):
+            c, s = abs(math.cos(math.radians(a))), abs(math.sin(math.radians(a)))
+            w, h = core._unrotated_size(200 * c + 50 * s, 200 * s + 50 * c, a)
+            self.assertAlmostEqual(w, 200, delta=1)
+            self.assertAlmostEqual(h, 50, delta=1)
+        w, h = core._unrotated_size(200, 100, 45)  # 풀 수 없는 각도여도 박스 안에 들어가야 함
+        self.assertLessEqual((w + h) * math.sqrt(0.5), 100.1)
+
+    def _sfx_page(self, angle, w=200, h=40):
+        m = self._bar(angle, w, h)
+        img = np.full((400, 400), 200, np.uint8)
+        img[::3] = 150
+        img[m > 0] = 10
+        ys, xs = np.nonzero(m)
+        r = core.Region(int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1, "o", "두두두두", "sfx")
+        return Image.fromarray(img).convert("RGB"), m, r
+
+    def test_sfx_rotated_from_mask_and_manual_angle_reuses_cleaning(self):
+        img, m, r = self._sfx_page(20)
+        cache: dict = {}
+        first = core.render(img, [r], None, m, cache=cache)
+        self.assertAlmostEqual(r.auto_angle, 20, delta=1.5)
+        ink = (np.abs(np.asarray(first.convert("L")).astype(int) - cv2.cvtColor(cache["clean"], cv2.COLOR_BGR2GRAY)) > 60)
+        self.assertAlmostEqual(core._text_angle(ink.astype(np.uint8)), 20, delta=4)
+
+        r.auto_angle = 0.0
+        with mock.patch.object(core, "clean_text") as clean:
+            again = core.render(img, [r], None, m, cache=cache)
+            r.angle = 0.0
+            flat = core.render(img, [r], None, m, cache=cache)
+        clean.assert_not_called()
+        self.assertTrue(np.array_equal(np.asarray(first), np.asarray(again)))
+        self.assertFalse(np.array_equal(np.asarray(first), np.asarray(flat)))
+
+        r.angle, r.kind = None, "bubble"  # 대사는 자동으로 돌리지 않음
+        core.render(img, [r], None, m)
+        self.assertEqual(core.text_tilt(r), 0)
+
+    def test_vertical_writing_rules(self):
+        def shape(kind, vertical=None, w=44, h=260):
+            r = core.Region(200 - w // 2, 200 - h // 2, 200 + w // 2, 200 + h // 2, "o", "고오오오", kind, vertical=vertical)
+            r.glyph_size = 40
+            bg = np.full((400, 400, 3), 255, np.uint8)
+            out = np.asarray(core.typeset(bg, [r], core.find_korean_font()).convert("L"))
+            ys, xs = np.nonzero(out < 128)
+            return (ys.max() - ys.min()) / (xs.max() - xs.min())
+
+        self.assertGreater(shape("sfx"), 2)
+        self.assertGreater(shape("sign"), 2)
+        self.assertLess(shape("sfx", vertical=False), 1)
+        self.assertLess(shape("sfx", w=150, h=260), 1)  # 2.5배가 안 되면 가로
+        with mock.patch.object(core, "_draw_tilted", wraps=core._draw_tilted) as spy:
+            shape("narration")  # 대사·나레이션은 직접 골랐을 때만
+            shape("bubble")
+        spy.assert_not_called()
+        self.assertGreater(shape("narration", vertical=True), 2)
+
+    def test_old_region_dict_without_new_fields_loads(self):
+        r = core.Region.from_dict(dict(x1=1, y1=2, x2=3, y2=4, original="a", translation="b"))
+        self.assertEqual((r.bubble, r.angle, r.vertical, r.auto_angle), (None, None, None, 0.0))
+
     def test_build_context_skips_sfx_and_limits_lines(self):
         regs = [core.Region(0, 0, 10, 10, f"src{i}", f"ko{i}", "bubble") for i in range(20)]
         regs.append(core.Region(0, 0, 10, 10, "ドカン", "쾅", "sfx"))

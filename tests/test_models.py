@@ -8,6 +8,7 @@ from unittest import mock
 
 import cv2
 import numpy as np
+from PIL import Image
 
 import models
 
@@ -173,6 +174,20 @@ class TestModels(unittest.TestCase):
         in_upscales = [interp for sh, ds, interp in calls if ds == (512, 512) and sh[0] < 512 and sh[1] < 512]
         self.assertTrue(in_upscales)
         self.assertTrue(all(i == cv2.INTER_CUBIC for i in in_upscales))
+
+    def test_whole_bubble_boxes_reported_separately(self):
+        labels = np.array([[0, 1, 0, 2]])
+        boxes = np.array([[[10, 10, 90, 90], [30, 30, 70, 70], [0, 0, 5, 5], [100, 100, 150, 140]]], np.float32)
+        scores = np.array([[0.9, 0.8, 0.1, 0.7]], np.float32)
+        sess = mock.Mock()
+        sess.get_inputs.return_value = [mock.Mock()]
+        whole: list = []
+        with mock.patch.object(models, "_session", return_value=sess), mock.patch.object(
+            models, "_run_with_fallback", return_value=(labels, boxes, scores)
+        ):
+            got = models.detect_bubbles(Image.new("RGB", (200, 200)), bubbles_out=whole)
+        self.assertEqual(whole, [(10, 10, 90, 90)])  # 신뢰도 낮은 것은 제외, 글자 박스는 그대로
+        self.assertEqual([b[4] for b in got], ["bubble", "narration"])
 
     def test_resize_mask_keeps_thin_strokes_when_shrinking(self):
         for x in range(100, 112):  # 위치에 따라 최근접 축소로는 사라지던 1px 세로획

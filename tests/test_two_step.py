@@ -81,6 +81,29 @@ class TestDetectAndTranslateRegions(unittest.TestCase):
         self.assertEqual([r.translation for r in got], ["번역10", "번역200"])
         self.assertEqual(names, [("ルフィ", "루피")])
 
+    def test_bubble_box_attached_shifted_and_kept(self):
+        img = Image.new("RGB", (200, 1200), "white")
+
+        def layout(part, bubbles_out=None):
+            bubbles_out += [(20, 100, 120, 220), (0, 50, 190, 400)]  # 작은 쪽(꼭 맞는 말풍선)을 골라야 함
+            return [(40, 130, 100, 190, "bubble"), (150, 500, 190, 560, "narration")], None
+
+        with mock.patch.object(core, "split_tall_image", return_value=[(0, 600), (600, 1200)]), mock.patch.object(
+            models, "detect_layout", side_effect=layout
+        ), mock.patch.object(core, "_local_mask_available", return_value=False):
+            regs, _ = core.detect_regions(img, log=lambda m: None)
+        got = {(r.y1, r.kind): r.bubble for r in regs}
+        self.assertEqual(got[(130, "bubble")], [20, 100, 120, 220])
+        self.assertEqual(got[(730, "bubble")], [20, 700, 120, 820])
+        self.assertIsNone(got[(500, "narration")])
+
+        src = core.Region(10, 10, 50, 60, "", "", "sfx", bubble=[0, 0, 70, 70], angle=15.0, vertical=True)
+        with mock.patch.object(
+            core, "translate_boxes_with_page", return_value=([core.Region(10, 10, 50, 60, "o", "t", "sfx")], [])
+        ):
+            out, _ = core.translate_regions(Image.new("RGB", (100, 100)), [src], "k", include_sfx=True, log=lambda m: None)
+        self.assertEqual((out[0].bubble, out[0].angle, out[0].vertical), ([0, 0, 70, 70], 15.0, True))
+
     def test_translate_regions_passes_service_tier_and_usage(self):
         img = Image.new("RGB", (100, 100), "white")
         regs = [core.Region(10, 10, 50, 50, "", "", "bubble")]

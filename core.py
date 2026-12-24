@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import platform
 import random
@@ -103,6 +104,10 @@ class Region:
     glyph_size: int = 0  # 원문 글자 크기 추정치(px). 식자 최대 크기 결정에 사용
     warn: str = ""  # "box_too_big"(감지 박스가 비정상적으로 큼) / "erase_too_wide"(그림을 지울 위험) → 원본 유지
     text_color: Optional[list[int]] = None  # 유채색 원문 글자색 [R, G, B] (흑백 대사는 None)
+    bubble: Optional[list[int]] = None  # 감지 모델이 찾은 말풍선 전체 박스 [x1, y1, x2, y2]
+    auto_angle: float = 0.0  # 원문 글자의 기울기 추정치(도, 시계 방향이 +). 효과음·간판만 잰다
+    angle: Optional[float] = None  # 사용자가 정한 기울기 (None이면 auto_angle 사용)
+    vertical: Optional[bool] = None  # 세로쓰기 여부 (None이면 자동)
 
     @property
     def w(self) -> int:
@@ -906,6 +911,29 @@ def split_tall_image(img: Image.Image, max_ratio: float = 2.0) -> list[tuple[int
     return spans or [(0, H)]
 
 
+def _holds(outer, r: Region) -> bool:
+    """말풍선 박스 outer가 글자 박스 r을 거의 다 품고 있는지"""
+    ix = min(r.x2, outer[2]) - max(r.x1, outer[0])
+    iy = min(r.y2, outer[3]) - max(r.y1, outer[1])
+    return ix > 0 and iy > 0 and ix * iy >= 0.85 * max(1, r.w * r.h)
+
+
+def _attach_bubbles(regions: list[Region], bubbles: list) -> None:
+    """글자 박스마다 그것을 품은 가장 작은 말풍선 박스를 연결한다."""
+    for r in regions:
+        fits = [b for b in bubbles if _holds(b, r)]
+        r.bubble = list(min(fits, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))) if fits else None
+
+
+def _shift_y(regions: list[Region], dy: int) -> None:
+    """웹툰 조각 안의 좌표를 원본 이미지 좌표로 옮긴다."""
+    for r in regions:
+        r.y1 += dy
+        r.y2 += dy
+        if r.bubble is not None:
+            r.bubble = [r.bubble[0], r.bubble[1] + dy, r.bubble[2], r.bubble[3] + dy]
+
+
 def _merge_slice_regions(existing: list[Region], incoming: list[Region], prev_ye: int, cur_ys: int) -> None:
     """겹치는 웹툰 분할 구간에서 중복 감지된 박스를 병합한다."""
     if cur_ys >= prev_ye:
@@ -1073,6 +1101,28 @@ def _fit_gradient_fill(crop: np.ndarray, mask: np.ndarray, bg_mask: np.ndarray) 
     return np.clip(Xm @ coeffs, 0, 255).astype(np.uint8)
 
 
+def _text_angle(mask: np.ndarray) -> float:
+    """글자 마스크의 주축 기울기(도, 시계 방향이 +). 가로로 놓인 글은 수평선, 세로로 놓인 글은 수직선 기준.
+
+    정사각형에 가까운 글자는 방향을 알 수 없고, 틀리게 돌리면 더 어색하므로 확실할 때만 0이 아닌 값을 준다."""
+    pts = cv2.findNonZero((mask > 0).astype(np.uint8))
+    if pts is None or len(pts) < 60:
+        return 0.0
+    (_, (w, h), a) = cv2.minAreaRect(pts)
+    if min(w, h) < 4 or max(w, h) < 1.5 * min(w, h):
+        return 0.0
+    if w < h:
+        a += 90
+    a = (a + 90) % 180 - 90  # 긴 변과 수평선 사이 각도
+    if abs(a) > 55:  # 수직에 가까우면 세로로 놓인 글. 45도 근처는 가로글로 본다 (반대로 돌아가는 것 방지)
+        a -= math.copysign(90, a)
+    _, _, bw, bh = cv2.boundingRect(pts)
+    # 똑바로 선 사각형보다 확실히 꼭 맞을 때만 기울어진 것으로 본다 (삐져나온 획 때문에 생기는 가짜 기울기 방지)
+    if abs(a) < 4 or w * h > 0.88 * bw * bh:
+        return 0.0
+    return round(float(a), 1)
+
+
 def _mask_dilate_iters(W: int, H: int) -> int:
     """감지 모델 글자 마스크의 팽창 횟수. 해상도가 높을수록 글자 테두리의 번짐도 넓어서 더 키운다.
     2보다 줄이면 저해상도에서도 글자 테두리가 남는다. 펼침면(두 쪽)은 짧은 변 기준이라 과하게 커지지 않음"""
@@ -1099,6 +1149,7 @@ def clean_text(
     for r in regions:
         m, (x1, y1, x2, y2), bg, glyph, art = _region_text_mask(gray, r)
         r.glyph_size = glyph
+        r.auto_angle = 0.0
         if r.warn in ("erase_too_wide", "art_text"):
             r.warn = ""  # 매번 다시 판단
         if r.warn == "box_too_big":
@@ -1113,6 +1164,8 @@ def clean_text(
             if by2 > by1 and bx2 > bx1:
                 tm[by1:by2, bx1:bx2] = text_mask[y1 + by1 : y1 + by2, x1 + bx1 : x1 + bx2]
             if tm.any():
+                if r.kind in ("sfx", "sign"):
+                    r.auto_angle = _text_angle(tm)
                 tm = cv2.dilate(tm, np.ones((3, 3), np.uint8), iterations=tm_iters)
                 m = cv2.bitwise_or(m, tm)
         if not m.any():
@@ -1577,6 +1630,7 @@ def _bubble_lobe(
     others: Optional[list] = None,
     borrow: float = 0.0,
     avoid: Optional[list] = None,
+    bound: Optional[list] = None,
 ):
     """글이 들어갈 말풍선 내부를 '모양 그대로' 마스크로 구한다.
 
@@ -1585,6 +1639,7 @@ def _bubble_lobe(
       원래 글이 있던 덩어리(lobe)만 남긴다.
     borrow/avoid: 다른 대사와 나눠 쓰는 말풍선에서 경계를 상대 쪽으로 borrow만큼 넘어가되,
       avoid(이미 놓인 글 사각형)는 비운다. 나눠 쓰는 말풍선이 아니면 None
+    bound: 말풍선 전체 박스. 테두리가 끊겨 채우기가 새는 말풍선에서, 박스에 내접하는 타원 밖을 잘라 낸다
     반환: (lobe 마스크 uint8, 창 x오프셋, 창 y오프셋, 내부 반지름 dmax) 또는 None
     """
     if r.kind not in ("bubble", "narration"):
@@ -1592,6 +1647,9 @@ def _bubble_lobe(
     H, W = clean_gray.shape
     m = int(max(r.w, r.h) * 1.2) + 20
     wx1, wy1, wx2, wy2 = max(0, r.x1 - m), max(0, r.y1 - m), min(W, r.x2 + m), min(H, r.y2 + m)
+    if bound is not None:  # 창이 말풍선보다 작으면 창 끝에 닿아 버려지므로 말풍선까지 넓힌다
+        wx1, wy1 = max(0, min(wx1, bound[0] - 2)), max(0, min(wy1, bound[1] - 2))
+        wx2, wy2 = min(W, max(wx2, bound[2] + 2)), min(H, max(wy2, bound[3] + 2))
     win = clean_gray[wy1:wy2, wx1:wx2]
     bx1, by1, bx2, by2 = r.x1 - wx1, r.y1 - wy1, r.x2 - wx1, r.y2 - wy1
     box = win[by1:by2, bx1:bx2]
@@ -1612,6 +1670,17 @@ def _bubble_lobe(
     flags = 4 | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (255 << 8)
     cv2.floodFill(win.copy(), ff, seed, 0, loDiff=15, upDiff=15, flags=flags)
     mask = (ff[1:-1, 1:-1] > 0).astype(np.uint8)
+    if bound is not None:
+        allowed = np.zeros((h, w), np.uint8)
+        # 테두리 두께만큼 안쪽으로. 원문이 있던 자리는 타원 밖이어도 말풍선 안이 확실하므로 남긴다
+        inset = max(3, int(0.03 * min(bound[2] - bound[0], bound[3] - bound[1])))
+        axes = ((bound[2] - bound[0]) // 2 - inset, (bound[3] - bound[1]) // 2 - inset)
+        if min(axes) < 4:
+            return None
+        center = ((bound[0] + bound[2]) // 2 - wx1, (bound[1] + bound[3]) // 2 - wy1)
+        cv2.ellipse(allowed, center, axes, 0, 0, 360, 1, -1)
+        allowed[max(0, by1) : by2, max(0, bx1) : bx2] = 1
+        mask &= allowed
     # 안쪽에 남은 작은 점(덜 지워진 글자 조각 등)만 메우기. 테두리 선은 건드리지 않음
     hn, hlab, hst, _ = cv2.connectedComponentsWithStats(1 - mask, connectivity=4)
     small = np.zeros(hn, bool)
@@ -1685,6 +1754,11 @@ def _bubble_lobe(
     if lobe[by1:by2, bx1:bx2].mean() < 0.5:  # 글 박스와 안 맞으면 포기
         return None
     return lobe, wx1, wy1, dmax
+
+
+def _lobe_bound(r: Region) -> Optional[list]:
+    """r에 쓸 수 있는 말풍선 박스. 사용자가 글자 박스를 옮겨 말풍선에서 벗어났으면 쓰지 않는다."""
+    return r.bubble if r.bubble is not None and len(r.bubble) == 4 and _holds(r.bubble, r) else None
 
 
 def _down_runs(inner: np.ndarray) -> np.ndarray:
@@ -1900,12 +1974,14 @@ def _draw_styled_text(
     stroke_w: int,
     kind: str,
     scale_x: float = 1.0,
+    angle: float = 0.0,
 ) -> None:
-    """텍스트 그리기. 효과음/간판은 이중 외곽선 + 드롭 섀도우, scale_x < 1.0은 장평 압축 적용."""
+    """텍스트 그리기. 효과음/간판은 이중 외곽선 + 드롭 섀도우, scale_x < 1.0은 장평 압축 적용.
+    angle: (cx, cy)를 중심으로 시계 방향으로 돌리는 각도"""
     if not text:
         return
     is_styled = kind in ("sfx", "sign")
-    if not is_styled and scale_x >= 0.999:
+    if not is_styled and scale_x >= 0.999 and not angle:
         ImageDraw.Draw(pil).text(
             (cx, cy), text, font=font, fill=fill, anchor="mm", stroke_width=stroke_w, stroke_fill=stroke
         )
@@ -1920,6 +1996,12 @@ def _draw_styled_text(
     patch = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
     pd = ImageDraw.Draw(patch)
     pcx, pcy = pw / 2 - (bbox[0] + bbox[2]) / 2, ph / 2 - (bbox[1] + bbox[3]) / 2
+    if angle:  # 돌려도 줄이 맞도록 글자의 기준점을 조각 한가운데에 둔다
+        pw = int(2 * max(abs(bbox[0]), abs(bbox[2]))) + 2 * pad
+        ph = int(2 * max(abs(bbox[1]), abs(bbox[3]))) + 2 * pad
+        patch = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+        pd = ImageDraw.Draw(patch)
+        pcx, pcy = pw / 2, ph / 2
 
     if is_styled:
         outer_col = (0, 0, 0, 255) if sum(stroke[:3]) > 380 else (255, 255, 255, 255)
@@ -1955,10 +2037,119 @@ def _draw_styled_text(
     if scale_x < 0.999:
         new_w = max(1, int(round(patch.width * scale_x)))
         patch = patch.resize((new_w, patch.height), Image.Resampling.LANCZOS)
+    if angle:
+        patch = patch.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=True)
 
     px = int(round(cx - patch.width / 2))
     py = int(round(cy - patch.height / 2))
     pil.paste(patch, (px, py), patch)
+
+
+# ---- 회전·세로쓰기 -----------------------------------------------------------
+
+# 세로로 쓸 때 90도 눕혀야 하는 기호
+_VERT_ROTATE = set("~～-‐―—–ー…‥()[]〈〉《》「」『』【】<>=:|")
+
+
+def text_tilt(r: Region) -> float:
+    """r을 그릴 기울기(도). 사용자가 정한 값이 먼저이고, 자동은 효과음·간판만."""
+    if r.angle is not None:
+        return float(r.angle)
+    return r.auto_angle if r.kind in ("sfx", "sign") else 0.0
+
+
+def _unrotated_size(w: float, h: float, angle: float) -> tuple[float, float]:
+    """angle만큼 돌렸을 때 w x h 박스에 꼭 맞는 사각형의 원래 크기"""
+    t = math.radians(abs(angle) % 180)
+    c, s = abs(math.cos(t)), abs(math.sin(t))
+    det = c * c - s * s
+    if abs(det) > 0.3:
+        uw, uh = (w * c - h * s) / det, (h * c - w * s) / det
+        if min(uw, uh) > 0:  # 글자는 사각형 모서리를 다 채우지 않아 짧은 변이 실제보다 작게 나온다
+            floor = 0.16 * max(uw, uh)
+            return max(uw, floor), max(uh, floor)
+    # 45도 근처이거나 박스 비율과 각도가 맞지 않으면(사용자가 직접 돌린 경우) 원래 비율대로 줄여서 넣는다
+    if s > c:
+        w0, h0 = h, w
+    else:
+        w0, h0 = w, h
+    k = min(w / (w0 * c + h0 * s), h / (w0 * s + h0 * c))
+    return w0 * k, h0 * k
+
+
+def _fit_vertical(
+    text: str, font_path: str, box_w: float, box_h: float, max_size: int, stroke_fn: Callable[[int], int]
+) -> Optional[tuple[int, list[str]]]:
+    """세로쓰기로 들어가는 가장 큰 글자 크기와 세로줄 목록(오른쪽 줄부터). 안 들어가면 None"""
+    paras = [p.split() for p in text.split("\n") if p.strip()]
+    lo, hi, best = 8, max(8, int(max_size)), None
+    while lo <= hi:
+        size = (lo + hi) // 2
+        step, col_w = _vert_pitch(size, stroke_fn(size))
+        room = int((box_h - 2 * stroke_fn(size)) // step)
+        cols: list[str] = []
+        ok = room >= 1
+        for words in paras if ok else []:
+            cur = ""
+            for word in words:
+                if len(word) > room:  # 어절이 한 줄보다 길면 이 크기는 포기
+                    ok = False
+                    break
+                if cur and len(cur) + 1 + len(word) > room:
+                    cols.append(cur)
+                    cur = word
+                else:
+                    cur = f"{cur} {word}" if cur else word
+            if not ok:
+                break
+            cols.append(cur)
+        if ok and cols and len(cols) * col_w <= box_w * 1.04:
+            best = (size, cols)
+            lo = size + 1
+        else:
+            hi = size - 1
+    return best
+
+
+def _vert_pitch(size: int, stroke_w: int) -> tuple[float, float]:
+    """세로쓰기의 (글자 간격, 줄 간격)"""
+    return size * 1.02 + stroke_w, size * 1.05 + 2 * stroke_w
+
+
+def _draw_tilted(
+    pil: Image.Image, r: Region, box: tuple, font_path: str, cap: int, bg: float, angle: float, vertical: Optional[bool]
+) -> None:
+    """box 안에 글을 기울이거나 세로로 쓴다. vertical: True/False, None이면 더 크게 들어가는 쪽"""
+    x1, y1, x2, y2 = box
+    bw, bh = _unrotated_size(max(8, x2 - x1 - 4), max(8, y2 - y1 - 4), angle)
+    stroke_fn = lambda s: _stroke_width(s, bg, r.kind)
+    cap = max(12, int(cap))
+    vert = _fit_vertical(r.translation, font_path, bw, bh, cap, stroke_fn) if vertical is not False else None
+    size, lines, scale_x = _fit_with_scale(r.translation, font_path, bw, bh, max_size=cap, stroke_fn=stroke_fn)
+    use_vert = vert is not None and (vertical is True or vert[0] > size)
+    cells: list[tuple[str, float, float, float]] = []  # (글자, 중심에서의 x, y, 글자만 따로 돌릴 각도)
+    if use_vert:
+        size, cols = vert
+        scale_x = 1.0
+        step, col_w = _vert_pitch(size, stroke_fn(size))
+        for i, col in enumerate(cols):
+            dx = ((len(cols) - 1) / 2 - i) * col_w
+            for j, ch in enumerate(col):
+                if ch == " ":
+                    continue
+                dy = (j - (len(col) - 1) / 2) * step
+                corner = 0.3 * size if ch in ".,、。" else 0.0  # 마침표·쉼표는 칸의 오른쪽 위로
+                cells.append((ch, dx + corner, dy - 2 * corner, 90.0 if ch in _VERT_ROTATE else 0.0))
+    else:
+        line_h = max(int(size * 1.18), size + 2 * stroke_fn(size))
+        cells = [(line, 0.0, (i - (len(lines) - 1) / 2) * line_h, 0.0) for i, line in enumerate(lines)]
+    font = _font(font_path, size)
+    fill, stroke = _pick_colors(r, bg)
+    t = math.radians(angle)
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    for s, dx, dy, own in cells:
+        px, py = cx + dx * math.cos(t) - dy * math.sin(t), cy + dx * math.sin(t) + dy * math.cos(t)
+        _draw_styled_text(pil, px, py, s, font, fill, stroke, stroke_fn(size), r.kind, scale_x, angle + own)
 
 
 def _pick_colors(r: Region, bg: float) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
@@ -2028,7 +2219,7 @@ def _borrow_space(
                 relaxed = lobe_cache[key]
             else:
                 relaxed = None
-                lobe = _bubble_lobe(clean_gray, r, others, borrow=borrow, avoid=avoid)
+                lobe = _bubble_lobe(clean_gray, r, others, borrow=borrow, avoid=avoid, bound=s["bound"])
                 if lobe is not None:
                     lmask, ox, oy, dmax = lobe
                     margin = max(2, int(0.08 * dmax))
@@ -2095,25 +2286,37 @@ def typeset(
         cap = int(min(base_cap, W / 14))
 
         others = [(o.x1, o.y1, o.x2, o.y2) for o in regions if o is not r]
+        tilt = text_tilt(r)
+        vertical = r.vertical
+        if vertical is None:  # 자동 세로쓰기는 아주 길쭉한 효과음·간판만 (일본어 대사는 대부분 세로로 길다)
+            uw, uh = _unrotated_size(r.w, r.h, tilt)
+            vertical = None if r.kind in ("sfx", "sign") and uh > 2.5 * uw else False
+        turned = bool(tilt) or vertical is not False
         # 1순위: 말풍선 실제 모양에 맞춰 줄마다 폭을 다르게 배치 (lobe 캐시 활용)
-        if lobe_cache is not None and idx in lobe_cache:
+        if turned:
+            cached_lobe = None  # 기울이거나 세로로 쓰는 글은 사각형 안에 배치
+        elif lobe_cache is not None and idx in lobe_cache:
             cached_lobe = lobe_cache[idx]
         else:
+            bound = None
             lobe = _bubble_lobe(clean_gray, r, others)
+            if lobe is None and _lobe_bound(r) is not None:  # 테두리가 끊긴 말풍선: 감지된 박스 안에서 다시 시도
+                bound = _lobe_bound(r)
+                lobe = _bubble_lobe(clean_gray, r, others, bound=bound)
             if lobe is not None:
                 lmask, ox, oy, dmax = lobe
                 margin = max(2, int(0.12 * dmax))
                 inner = cv2.erode(lmask, np.ones((2 * margin + 1, 2 * margin + 1), np.uint8))
                 region = clean_gray[oy : oy + lmask.shape[0], ox : ox + lmask.shape[1]][lmask > 0]
                 bg = float(np.median(region)) if region.size else 255
-                cached_lobe = (inner, ox, oy, bg)
+                cached_lobe = (inner, ox, oy, bg, bound)
             else:
                 cached_lobe = None
             if lobe_cache is not None:
                 lobe_cache[idx] = cached_lobe
 
         if cached_lobe is not None:
-            inner, ox, oy, bg = cached_lobe
+            inner, ox, oy, bg, bound = cached_lobe
             stroke_fn = lambda s, b=bg, k=r.kind: _stroke_width(s, b, k)
             shaped = _fit_shape_with_scale(
                 r.translation, r_font, inner, max_size=max(cap, 12), stroke_fn=stroke_fn
@@ -2121,7 +2324,7 @@ def typeset(
             if shaped:
                 size, placed, scale_x = shaped
                 shapes[idx] = dict(
-                    size=size, placed=placed, scale_x=scale_x, ox=ox, oy=oy, bg=bg, cap=max(cap, 12),
+                    size=size, placed=placed, scale_x=scale_x, ox=ox, oy=oy, bg=bg, cap=max(cap, 12), bound=bound,
                     font_path=r_font, font=_font(r_font, size), stroke_w=_stroke_width(size, bg, r.kind),
                 )  # fmt: skip
                 continue
@@ -2142,6 +2345,9 @@ def typeset(
 
         # 배경 밝기 및 원문 색 기반 글씨/테두리 색
         bg = float(np.median(clean_gray[y1:y2, x1:x2])) if (y2 > y1 and x2 > x1) else 255
+        if turned:
+            _draw_tilted(pil, r, (x1, y1, x2, y2), r_font, cap, bg, tilt, vertical)
+            continue
         stroke_fn = lambda s, b=bg, k=r.kind: _stroke_width(s, b, k)
         size, lines, scale_x = _fit_with_scale(
             r.translation, r_font, bw, bh, max_size=max(cap, 12), stroke_fn=stroke_fn
@@ -2198,7 +2404,7 @@ def render(
            (번역문만 고칠 때 LaMa와 floodFill을 다시 돌리지 않음)"""
     font_path = find_korean_font(font_path)
     key = (
-        tuple((r.x1, r.y1, r.x2, r.y2, r.kind, r.warn == "box_too_big") for r in regions),
+        tuple((r.x1, r.y1, r.x2, r.y2, r.kind, r.warn == "box_too_big", tuple(r.bubble or ())) for r in regions),
         bool(use_lama),
         text_mask.shape if text_mask is not None else None,
     )
@@ -2214,6 +2420,8 @@ def render(
             r.glyph_size = g
             r.warn = w
             r.text_color = list(col) if col is not None else None
+        for r, a in zip(regions, cache.get("angles", [r.auto_angle for r in regions])):
+            r.auto_angle = a
         lobe_cache = cache.setdefault("lobes", {})
     else:
         bgr = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
@@ -2228,6 +2436,7 @@ def render(
                 glyphs=[r.glyph_size for r in regions],
                 warns=[r.warn for r in regions],
                 colors=[list(r.text_color) if r.text_color is not None else None for r in regions],
+                angles=[r.auto_angle for r in regions],
                 lobes=lobe_cache,
             )
     return typeset(cleaned, regions, font_path, font_map=font_map, lobe_cache=lobe_cache)
@@ -2283,12 +2492,13 @@ def translate_image(
         # 웹툰 조각끼리도 문맥과 고유명사 이어주기
         ctx = context if i == 0 else build_context(regions)
         slice_glossary = merge_glossary(glossary, slice_auto)
+        bubbles: list = []  # 이 조각의 말풍선 전체 박스
 
         if detector == "local":
             import models
 
             log("  로컬 모델로 글자 위치 찾는 중…")
-            layout, m = models.detect_layout(part)
+            layout, m = models.detect_layout(part, bubbles_out=bubbles)
             if full_mask is not None and m is not None:
                 full_mask[ys:ye] = np.maximum(full_mask[ys:ye], m)
             boxes = [b[:4] for b in _reading_order(layout, part.height, rtl=rtl)]
@@ -2327,6 +2537,11 @@ def translate_image(
 
                 log("  로컬 모델로 글자 픽셀 찾는 중(지우기용)…")
                 full_mask[ys:ye] = np.maximum(full_mask[ys:ye], models.detect_text(part)[1])
+                if models.is_available("bubble_detector"):
+                    try:
+                        models.detect_bubbles(part, bubbles_out=bubbles)
+                    except Exception as e:  # 식자 공간 보조용이라 실패해도 번역은 계속
+                        log(f"  말풍선 감지 실패(무시): {e}")
             page_fn = lambda: detect_and_translate(
                 part,
                 api_key,
@@ -2373,9 +2588,8 @@ def translate_image(
         if names_out is not None:
             names_out.extend(names)
         flag_suspicious(found, part.width, part.height)  # 조각 기준으로 판단
-        for r in found:
-            r.y1 += ys
-            r.y2 += ys
+        _attach_bubbles(found, bubbles)
+        _shift_y(found, ys)
         if i == 0:
             regions.extend(found)
         else:
@@ -2417,10 +2631,13 @@ def detect_regions(
         if len(spans) > 1:
             log(f"  조각 {i + 1}/{len(spans)} 감지 중…")
         part = image.crop((0, ys, image.width, ye))
-        layout, m = models.detect_layout(part)
+        bubbles: list = []
+        layout, m = models.detect_layout(part, bubbles_out=bubbles)
         if full_mask is not None and m is not None:
             full_mask[ys:ye] = np.maximum(full_mask[ys:ye], m)
-        found = [Region(x1, y1 + ys, x2, y2 + ys, "", "", kind) for x1, y1, x2, y2, kind in _reading_order(layout, part.height, rtl)]
+        found = [Region(x1, y1, x2, y2, "", "", kind) for x1, y1, x2, y2, kind in _reading_order(layout, part.height, rtl)]
+        _attach_bubbles(found, bubbles)
+        _shift_y(found, ys)
         if i == 0:
             regions.extend(found)
         else:
@@ -2513,7 +2730,10 @@ def translate_regions(
             if f is None or (f.kind == "sfx" and not include_sfx):
                 continue
             src = regions[i]
-            results[i] = Region(src.x1, src.y1, src.x2, src.y2, f.original, f.translation, f.kind)
+            results[i] = Region(
+                src.x1, src.y1, src.x2, src.y2, f.original, f.translation, f.kind,
+                bubble=src.bubble, angle=src.angle, vertical=src.vertical,
+            )  # fmt: skip
     out = [results[i] for i in range(len(regions)) if i in results]
     skipped = len(regions) - len(out)
     log(f"  박스 {len(out)}개 번역" + (f", 번역할 글자가 없어 {skipped}개 제외" if skipped else ""))

@@ -424,9 +424,12 @@ def detect_text(image: Image.Image, conf: float = 0.3, mask_thr: float = 0.3):
 BUBBLE_LABEL_KIND = {1: "bubble", 2: "narration"}
 
 
-def detect_bubbles(image: Image.Image, conf: float = 0.4) -> list[tuple[int, int, int, int, str]]:
+def detect_bubbles(
+    image: Image.Image, conf: float = 0.4, bubbles_out: Optional[list] = None
+) -> list[tuple[int, int, int, int, str]]:
     """RT-DETR 말풍선 감지 모델로 글자 박스를 찾는다.
     반환: [(x1, y1, x2, y2, kind)] — 말풍선 안 글자는 "bubble", 말풍선 밖 글자는 "narration".
+    bubbles_out: 글자가 아니라 말풍선 전체를 감싸는 박스 (x1, y1, x2, y2)가 추가됨
     """
     sess = _session("bubble_detector")
     rgb = image.convert("RGB")
@@ -439,6 +442,12 @@ def detect_bubbles(image: Image.Image, conf: float = 0.4) -> list[tuple[int, int
         feed[ins[1].name] = np.array([[W, H]], np.int64)
     labels, boxes, scores = _run_with_fallback("bubble_detector", feed)
     labels, boxes, scores = labels[0], boxes[0], scores[0]
+    if bubbles_out is not None:
+        whole = (scores >= conf) & (labels == 0)
+        b0, s0 = boxes[whole].astype(np.float32), scores[whole]
+        for i in _nms(b0, s0, 0.7) if len(b0) else []:
+            x1, y1, x2, y2 = (int(round(v)) for v in b0[i].tolist())
+            bubbles_out.append((max(0, x1), max(0, y1), min(W, x2), min(H, y2)))
     sel = (scores >= conf) & np.isin(labels, list(BUBBLE_LABEL_KIND))
     labels, boxes, scores = labels[sel], boxes[sel], scores[sel]
     out: list[tuple[int, int, int, int, str]] = []
@@ -463,13 +472,16 @@ def _coverage(box, others) -> float:
     return covered / area
 
 
-def detect_layout(image: Image.Image) -> tuple[list[tuple[int, int, int, int, str]], Optional[np.ndarray]]:
+def detect_layout(
+    image: Image.Image, bubbles_out: Optional[list] = None
+) -> tuple[list[tuple[int, int, int, int, str]], Optional[np.ndarray]]:
     """로컬 감지: 말풍선 감지 모델 박스(주력) + comic-text-detector가 찾은 나머지 글자(효과음 등) + 글자 마스크.
-    둘 중 받아둔 모델만 사용한다. 반환: ([(x1, y1, x2, y2, kind)], 글자 마스크 또는 None)"""
+    둘 중 받아둔 모델만 사용한다. 반환: ([(x1, y1, x2, y2, kind)], 글자 마스크 또는 None)
+    bubbles_out: 말풍선 전체 박스 (x1, y1, x2, y2)가 추가됨"""
     boxes: list[tuple[int, int, int, int, str]] = []
     mask: Optional[np.ndarray] = None
     if is_available("bubble_detector"):
-        boxes = detect_bubbles(image)
+        boxes = detect_bubbles(image, bubbles_out=bubbles_out)
     if is_available("detector"):
         ctd_boxes, mask = detect_text(image)
         if not boxes:

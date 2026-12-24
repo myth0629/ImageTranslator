@@ -93,6 +93,32 @@ class TestGUI(unittest.TestCase):
     def _use_local(self):
         self.win.cb_engine.setCurrentIndex(self.win.cb_engine.findData("local"))
 
+    def test_detail_panel_direction_and_angle(self):
+        win = self.win
+        win.add_paths([str(self._make_img("a.png"))])
+        page = win.page()
+        page.regions = [core.Region(10, 10, 60, 30, "ド", "두", "sfx", auto_angle=12.4)]
+        win.fill_table(select=0)
+        self.assertTrue(win.chk_detail_angle.isChecked())
+        self.assertEqual(win.sp_detail_angle.value(), 12)
+        self.assertEqual(page.undo_stack, [])  # 값을 표시하는 것만으로는 바뀌지 않음
+
+        win.sp_detail_angle.setValue(20)
+        win.sp_detail_angle.setValue(25)
+        self.assertEqual(page.regions[0].angle, 25.0)
+        self.assertFalse(win.chk_detail_angle.isChecked())
+        self.assertEqual(len(page.undo_stack), 1)  # 연속 조절은 한 번에 되돌리기
+
+        win.chk_detail_angle.setChecked(True)
+        self.assertIsNone(page.regions[0].angle)
+        self.assertEqual(win.sp_detail_angle.value(), 12)
+
+        win.cb_detail_dir.setCurrentIndex(2)
+        win.cb_detail_dir.activated.emit(2)
+        self.assertIs(page.regions[0].vertical, True)
+        win.undo()
+        self.assertIsNone(page.regions[0].vertical)
+
     def test_engine_choice_reaches_worker(self):
         self.win.add_paths([str(self._make_img("a.png"))])
         self.win.ed_key.setText("k")

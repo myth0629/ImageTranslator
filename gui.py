@@ -96,6 +96,7 @@ from core import (
     Region,
     build_context,
     detect_regions,
+    text_tilt,
     format_work_name,
     guess_work_source,
     has_hangul,
@@ -1332,7 +1333,7 @@ class RenderWorker(QThread):
                     self.snap_cache,
                     font_map=self.font_map,
                 )
-                meta = [(r.glyph_size, r.warn, r.text_color) for r in self.snap_regions]
+                meta = [(r.glyph_size, r.warn, r.text_color, r.auto_angle) for r in self.snap_regions]
                 qimg = pil_to_qimage(out)
                 self.done.emit(self.gen, self.page, "render", out, qimg, meta, self.snap_cache, self.keep_view)
             else:
@@ -1662,6 +1663,7 @@ class MainWindow(QMainWindow):
         self._filling_table = False
         self._updating_detail = False
         self._detail_undo_row = -1
+        self._detail_angle_undo_row = -1
         self._page_filter = "all"
         self._lama_update_asked = False
         self._theme = "dark"
@@ -2271,6 +2273,29 @@ class MainWindow(QMainWindow):
         self.lbl_detail_orig.setWordWrap(True)
         self.lbl_detail_orig.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         dlay.addWidget(self.lbl_detail_orig)
+
+        # 글 방향·기울기 (자동이 틀렸을 때 직접 조절)
+        self.cb_detail_dir = QComboBox()
+        for label, val in (("방향 자동", None), ("가로쓰기", False), ("세로쓰기", True)):
+            self.cb_detail_dir.addItem(label, val)
+        self.cb_detail_dir.setToolTip("자동: 아주 길쭉한 효과음·간판은 세로로 쓰는 편이 더 클 때 세로로 씁니다.")
+        self.cb_detail_dir.activated.connect(self._on_detail_dir_changed)
+        self.chk_detail_angle = QCheckBox("기울기 자동")
+        self.chk_detail_angle.setToolTip("효과음·간판을 원문 글자의 기울기에 맞춰 돌립니다 (텍스트 감지 모델 필요).")
+        self.chk_detail_angle.toggled.connect(self._on_detail_angle_auto)
+        self.sp_detail_angle = QSpinBox()
+        self.sp_detail_angle.setRange(-90, 90)
+        self.sp_detail_angle.setSuffix("°")
+        self.sp_detail_angle.setKeyboardTracking(False)
+        self.sp_detail_angle.setToolTip("시계 방향이 +. 값을 바꾸면 자동이 꺼집니다.")
+        self.sp_detail_angle.valueChanged.connect(self._on_detail_angle_changed)
+        drow = QHBoxLayout()
+        drow.addWidget(self.cb_detail_dir)
+        drow.addStretch(1)
+        drow.addWidget(self.chk_detail_angle)
+        drow.addWidget(self.sp_detail_angle)
+        dlay.addLayout(drow)
+        self._sync_detail_layout(None)
 
         self.ed_detail_trans = QPlainTextEdit()
         self.ed_detail_trans.setPlaceholderText("번역문 입력… (자동으로 이미지에 반영됩니다)")
@@ -3462,7 +3487,8 @@ class MainWindow(QMainWindow):
             return
         if mode == "render":
             if meta is not None and len(meta) == len(page.regions):
-                for r, (g, w, col) in zip(page.regions, meta):
+                for r, (g, w, col, ang) in zip(page.regions, meta):
+                    r.auto_angle = ang
                     r.glyph_size = g
                     r.warn = w
                     r.text_color = list(col) if col is not None else None
@@ -3472,6 +3498,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"그리기 완료: {page.name}", 2500)
         if page is not self.page():
             return
+        if mode == "render" and 0 <= self._selected_row() < len(page.regions):  # 새로 잰 자동 기울기 표시
+            self._sync_detail_layout(page.regions[self._selected_row()], not self._busy())
         if self.act_edit.isChecked():
             if mode == "load":
                 self.view.set_compare_mode(False)
@@ -3544,7 +3572,8 @@ class MainWindow(QMainWindow):
         if [r.to_dict() for r in page.regions] != snap:  # 그리는 동안 박스·번역이 바뀜
             return
         if meta is not None and len(meta) == len(page.regions):
-            for r, (g, w, col) in zip(page.regions, meta):
+            for r, (g, w, col, ang) in zip(page.regions, meta):
+                r.auto_angle = ang
                 r.glyph_size = g
                 r.warn = w
                 r.text_color = list(col) if col is not None else None
@@ -3683,6 +3712,7 @@ class MainWindow(QMainWindow):
         row = self._selected_row()
         self._updating_detail = True
         self._detail_undo_row = -1
+        self._detail_angle_undo_row = -1
         try:
             if not page or not (0 <= row < len(page.regions)):
                 self.lbl_detail_idx.setText("선택된 항목 없음")
@@ -3692,6 +3722,7 @@ class MainWindow(QMainWindow):
                 self.lbl_detail_orig.setText("표에서 항목을 선택하면 여기서 편하게 번역문을 수정할 수 있습니다.")
                 self.ed_detail_trans.setPlainText("")
                 self.ed_detail_trans.setEnabled(False)
+                self._sync_detail_layout(None)
                 return
             r = page.regions[row]
             busy = self._busy()
@@ -3708,8 +3739,59 @@ class MainWindow(QMainWindow):
             if self.ed_detail_trans.toPlainText() != r.translation:
                 self.ed_detail_trans.setPlainText(r.translation)
             self.ed_detail_trans.setEnabled(not busy)
+            self._sync_detail_layout(r, not busy)
         finally:
             self._updating_detail = False
+
+    def _sync_detail_layout(self, r: Region | None, enabled: bool = True):
+        """방향·기울기 칸을 r의 값으로 맞춘다 (값을 바꾼 것으로 처리하지 않음)"""
+        for w in (self.cb_detail_dir, self.chk_detail_angle, self.sp_detail_angle):
+            w.setEnabled(r is not None and enabled)
+            w.blockSignals(True)
+        self.cb_detail_dir.setCurrentIndex({None: 0, False: 1, True: 2}[r.vertical if r else None])
+        self.chk_detail_angle.setChecked(r is None or r.angle is None)
+        self.sp_detail_angle.setValue(round(text_tilt(r)) if r else 0)
+        for w in (self.cb_detail_dir, self.chk_detail_angle, self.sp_detail_angle):
+            w.blockSignals(False)
+
+    def _detail_region(self) -> tuple[Page, Region] | None:
+        """상세 패널에서 고칠 수 있는 (페이지, 선택된 항목)"""
+        page, row = self.page(), self._selected_row()
+        if self._updating_detail or self._busy() or not page or not (0 <= row < len(page.regions)):
+            return None
+        return page, page.regions[row]
+
+    def _on_detail_dir_changed(self, *_):
+        got = self._detail_region()
+        val = self.cb_detail_dir.currentData()
+        if got and got[1].vertical is not val:
+            self._push_undo(got[0])
+            got[1].vertical = val
+            self._region_changed(got[0])
+            self._update_buttons()
+
+    def _on_detail_angle_auto(self, on: bool):
+        got = self._detail_region()
+        if got and on != (got[1].angle is None):
+            page, r = got
+            self._push_undo(page)
+            r.angle = None if on else float(self.sp_detail_angle.value())
+            self._sync_detail_layout(r)
+            self._region_changed(page)
+            self._update_buttons()
+
+    def _on_detail_angle_changed(self, value: int):
+        got = self._detail_region()
+        if not got or got[1].angle == float(value):
+            return
+        page, r = got
+        if self._detail_angle_undo_row != self._selected_row():  # 화살표를 여러 번 눌러도 한 번에 되돌리기
+            self._push_undo(page)
+            self._detail_angle_undo_row = self._selected_row()
+        r.angle = float(value)
+        self._sync_detail_layout(r)
+        self._region_changed(page)
+        self._update_buttons()
 
     def _on_detail_kind_changed(self, *_):
         if self._updating_detail or self._busy():
